@@ -41,7 +41,7 @@ Don't panic. Most of what it finds is one settings change away from fixed, and `
 The default output, from the test fixture in `tests/test_scan.py`:
 
 ```text
-shrapnel 0.3.0 in my-project: 2 critical, 5 high, 7 medium, 1 low
+shrapnel 0.3.0 in my-project: 2 critical, 5 high, 7 medium, 2 low
 
 Claude Code  acts without asking · no sandbox · network open · 2 MCP servers (2 auto-approved)
   CRITICAL  Default mode is bypassPermissions
@@ -52,10 +52,11 @@ Claude Code  acts without asking · no sandbox · network open · 2 MCP servers 
 Codex        acts without asking · no sandbox · network open · 1 MCP server (1 auto-approved)
   CRITICAL  approval_policy is never and there is no sandbox
   HIGH      MCP server 'linear' has a credential written into its config
-  MEDIUM    MCP server 'linear' runs all tools without asking
+  MEDIUM    Codex can probably delete data through MCP server 'linear' without asking
 
 Cursor       1 MCP server
   HIGH      MCP server 'db' has a credential written into its config
+  LOW       Cursor can probably delete data and change code or run jobs through MCP server 'db' after asking you
 
 HIGH      3 credential files are readable by an agent that can act without asking
 MEDIUM    1 secret-named environment variable is inherited by agents started from this shell
