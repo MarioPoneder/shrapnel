@@ -11,7 +11,17 @@ from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Severity
 from ..capabilities import ASKS, AUTO, BLOCKED, READ, ToolPolicy, assess, match_any
 from . import codex_plugins
-from ..util import bearer_in_header, command_line, looks_like_inline_secret, read_toml, scrub_url, url_has_credential
+from ..util import (
+    args_have_credential,
+    bearer_in_header,
+    command_line,
+    looks_like_inline_secret,
+    read_toml,
+    scrub_text,
+    scrub_url,
+    text_has_credential,
+    url_has_credential,
+)
 
 AGENT = "Codex"
 
@@ -132,7 +142,18 @@ def _hooks(ctx: ScanContext, profile: AgentProfile, cfg: dict, path: Path) -> No
         for group in groups if isinstance(groups, list) else []:
             for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
                 if isinstance(h, dict) and h.get("command"):
-                    profile.hooks.append(Hook(AGENT, str(event), str(h["command"]), ctx.show(path)))
+                    command = str(h["command"])
+                    profile.hooks.append(Hook(AGENT, str(event), scrub_text(command), ctx.show(path)))
+                    if text_has_credential(command):
+                        ctx.add(
+                            "SH002",
+                            Severity.HIGH,
+                            AGENT,
+                            f"Hook on {event} has a credential written into its command",
+                            "Anything that can read this file, including the agent itself, gets the "
+                            "credential. Read it from an environment variable in the hook instead.",
+                            path,
+                        )
 
 
 def _env_var_names(env_vars: object) -> set[str]:
@@ -205,6 +226,8 @@ def codex_server(
     inline += sorted(f"header:{k}" for k, v in headers.items() if looks_like_inline_secret(k, v) or bearer_in_header(v))
     if isinstance(url, str) and url_has_credential(url):
         inline.append("url")
+    if not isinstance(url, str) and args_have_credential(spec.get("command"), spec.get("args")):
+        inline.append("args")
     oauth = spec.get("oauth") if isinstance(spec.get("oauth"), dict) else {}
     if looks_like_inline_secret("client_secret", oauth.get("client_secret")):
         inline.append("oauth.client_secret")

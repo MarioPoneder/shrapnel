@@ -80,7 +80,8 @@ def test_project_mcp_server_enabled_by_flag(tmp_path):
     assert repo_tool.enabled and repo_tool.scope == "project"
     github = next(s for s in cc.mcp_servers if s.name == "github")
     assert github.auto_approved
-    assert github.inline_secret_keys == ["GITHUB_TOKEN"]
+    # The fixture also passes the token as "--token <value>", which is a literal credential too.
+    assert github.inline_secret_keys == ["GITHUB_TOKEN", "args"]
 
 
 def test_no_secret_values_in_any_output(tmp_path):

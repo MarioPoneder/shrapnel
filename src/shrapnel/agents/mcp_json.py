@@ -7,7 +7,14 @@ from pathlib import Path
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
 from ..context import ScanContext
 from ..model import McpServer, Severity
-from ..util import bearer_in_header, command_line, looks_like_inline_secret, scrub_url, url_has_credential
+from ..util import (
+    args_have_credential,
+    bearer_in_header,
+    command_line,
+    looks_like_inline_secret,
+    scrub_url,
+    url_has_credential,
+)
 
 
 def parse_servers(
@@ -37,6 +44,8 @@ def parse_servers(
         )
         if isinstance(url, str) and url_has_credential(url):
             inline.append("url")
+        if not isinstance(url, str) and args_have_credential(spec.get("command"), spec.get("args")):
+            inline.append("args")
 
         server = McpServer(
             agent=agent,
