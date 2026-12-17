@@ -146,6 +146,8 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 
 ## What it reads
 
+Files are looked for where each platform puts them. Claude Code managed settings are read from `/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on Linux and `C:\Program Files\ClaudeCode` on Windows, with the drop-in files in `managed-settings.d/`, and from Claude Code's cached copy of server-managed settings (`remote-settings.json`), which replaces them when it sets anything. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move the per-user files, and shrapnel follows them. Credential files are also looked for under `%APPDATA%` on Windows (gcloud, GitHub CLI) and where `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `KUBECONFIG` and `DOCKER_CONFIG` point.
+
 | Agent | Files | Coverage |
 | --- | --- | --- |
 | Claude Code | managed settings, `~/.claude/settings.json`, `.claude/settings.json`, `.claude/settings.local.json`, `~/.claude.json`, `.mcp.json`, `~/.claude/plugins/` | Permission mode, allow, ask and deny rules, additional directories, sandbox, network allowlist, hooks, MCP servers and their approval, `disabledMcpServers`, and enabled plugins with the MCP servers and hooks they add |
@@ -161,7 +163,7 @@ Config formats follow each vendor's documentation as of December 2026. Agents ch
 - **It never runs anything.** MCP servers are listed, not started. No network requests are made.
 - **It never records secret values.** Credentials appear as a key name, a file path or `<redacted>`. Paths under your home folder are shown as `~` so a report can be shared without your username. That covers the spellings shrapnel can derive from the path: either slash, any letter case on Windows and macOS, `file://` URLs (also with the colon written `%3A`), the Git Bash and WSL forms, and a path glued to a one-letter flag such as `-I/home/name/include`. It does not cover Windows short names (`C:\Users\ZAPHOD~1`) or a username that appears on its own, for example as a command argument.
 - **It does not judge intent.** shrapnel reports what an agent is allowed to do. It cannot tell whether an MCP server is malicious, and it does not scan tool descriptions or skills for injected text.
-- **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), server-managed policy fetched at login, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
+- **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), managed policy delivered through the Windows registry or a macOS configuration profile, server-managed policy newer than Claude Code's local cache, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
 - **It does not list a server's live tools.** What a server can do comes from the catalogue, your rules or a guess, as described above.
 
 ## Development
