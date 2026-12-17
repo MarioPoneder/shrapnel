@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..context import ScanContext
+from ..reading import list_dir
 from ..model import AgentProfile, Severity
 from ..util import read_json
 from .mcp_json import parse_servers
@@ -76,20 +77,45 @@ def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
     return profile
 
 
+def _vscode_user_files(ctx: ScanContext) -> list[Path]:
+    """The user-level mcp.json of the default profile and of each named profile.
+
+    VS Code keeps a profile's files in its User folder, where its documentation places
+    settings.json: %APPDATA%\\Code\\User on Windows, ~/Library/Application Support/Code/User on
+    macOS and ~/.config/Code/User on Linux, with named profiles under profiles/<id>.
+    """
+    if ctx.platform.startswith("win"):
+        appdata = next((v for k, v in ctx.environ.items() if k.upper() == "APPDATA" and v), "")
+        base = Path(appdata) if appdata else ctx.home / "AppData" / "Roaming"
+    elif ctx.platform == "darwin":
+        base = ctx.home / "Library" / "Application Support"
+    else:
+        base = ctx.home / ".config"
+    files: list[Path] = []
+    for product in ("Code", "Code - Insiders"):
+        user = base / product / "User"
+        files.append(user / "mcp.json")
+        files += [p / "mcp.json" for p in list_dir(user / "profiles")]
+    return files
+
+
 def scan_vscode(ctx: ScanContext) -> AgentProfile | None:
-    if not ctx.project:
-        return None
-    path = ctx.project / ".vscode" / "mcp.json"
-    data = read_json(path, lenient=True)  # VS Code reads its JSON files with comments and trailing commas
-    if data is None:
-        return None
     profile = AgentProfile(
         agent="VS Code (Copilot)",
-        config_files=[ctx.show(path)],
         approval="not read yet",
         shell_sandbox="not read yet",
         network="not read yet",
     )
-    profile.mcp_servers = parse_servers(ctx, "VS Code (Copilot)", data.get("servers"), "project", path)
-    profile.notes.append("only the workspace mcp.json is read so far")
+    sources = [("user", path) for path in _vscode_user_files(ctx)]
+    if ctx.project:
+        sources.append(("project", ctx.project / ".vscode" / "mcp.json"))
+    for scope, path in sources:
+        data = read_json(path, lenient=True)  # VS Code reads its JSON files with comments and trailing commas
+        if data is None:
+            continue
+        profile.config_files.append(ctx.show(path))
+        profile.mcp_servers += parse_servers(ctx, "VS Code (Copilot)", data.get("servers"), scope, path)
+    if not profile.config_files:
+        return None
+    profile.notes.append("MCP servers only: the workspace mcp.json and the user-level mcp.json of each profile")
     return profile
