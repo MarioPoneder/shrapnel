@@ -17,7 +17,7 @@ from .mcp_json import parse_servers
 def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
     profile = AgentProfile(agent="Cursor", approval="not read yet", shell_sandbox="not read yet", network="not read yet")
     paths = [("user", ctx.home / ".cursor" / "mcp.json")]
-    if ctx.project:
+    if ctx.project and ctx.project != ctx.home:
         paths.append(("project", ctx.project / ".cursor" / "mcp.json"))
     for scope, path in paths:
         if (data := read_json(path)) is not None:
@@ -51,7 +51,7 @@ def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
 def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
     profile = AgentProfile(agent="Gemini CLI", approval="default: asks", shell_sandbox="not read yet", network="not read yet")
     paths = [("user", ctx.home / ".gemini" / "settings.json")]
-    if ctx.project:
+    if ctx.project and ctx.project != ctx.home:
         paths.append(("project", ctx.project / ".gemini" / "settings.json"))
     for scope, path in paths:
         data = read_json(path)

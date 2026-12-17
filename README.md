@@ -159,7 +159,7 @@ Config formats follow each vendor's documentation as of December 2026. Agents ch
 ## What it will not do
 
 - **It never runs anything.** MCP servers are listed, not started. No network requests are made.
-- **It never records secret values.** Credentials appear as a key name, a file path or `<redacted>`. Paths under your home folder are shown as `~` so a report can be shared without your username.
+- **It never records secret values.** Credentials appear as a key name, a file path or `<redacted>`. Paths under your home folder are shown as `~` so a report can be shared without your username. That covers every spelling shrapnel can derive from the path: either slash, any letter case on Windows and macOS, `file://` URLs, and the Git Bash and WSL forms. It does not cover Windows short names (`C:\Users\ZAPHOD~1`) or a username that appears on its own, for example as a command argument.
 - **It does not judge intent.** shrapnel reports what an agent is allowed to do. It cannot tell whether an MCP server is malicious, and it does not scan tool descriptions or skills for injected text.
 - **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), server-managed policy fetched at login, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
 - **It does not list a server's live tools.** What a server can do comes from the catalogue, your rules or a guess, as described above.

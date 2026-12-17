@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sys
 import tomllib
-from pathlib import Path
+from collections.abc import Iterable
+from pathlib import Path, PurePath, PureWindowsPath
+from urllib.parse import quote
 
 # Key names that usually hold a credential.
 SECRET_NAME = re.compile(
@@ -121,20 +124,68 @@ def read_toml(path: Path) -> dict | None:
         return None
 
 
-class PathDisplay:
-    """Shows paths relative to home as ~ so reports don't leak usernames."""
+_PATH_CHAR = r"A-Za-z0-9_"
 
-    def __init__(self, home: Path, project: Path | None = None):
+
+def _home_pattern(home: PurePath) -> re.Pattern | None:
+    """A regex that finds `home` inside free text, however the text spells it.
+
+    On Windows the same folder can be written with either slash, doubled backslashes, any
+    letter case, as a file:// URL, or in the Git Bash and WSL forms (/c/Users/..., /mnt/c/Users/...).
+    """
+    parts = home.parts
+    if len(parts) < 2:
+        return None  # a bare root: replacing it would rewrite every path
+    sep = r"[\\/]+"
+    drive = home.drive
+    if len(drive) == 2 and drive[1] == ":":
+        letter = re.escape(drive[0])
+        head = rf"(?:(?<![A-Za-z0-9]){letter}:|(?<![{_PATH_CHAR}.~-])(?:/mnt|/cygdrive)?/{letter}(?=[\\/]))" + sep
+    elif drive:  # UNC share
+        head = r"[\\/]{2,}" + sep.join(re.escape(x) for x in re.split(r"[\\/]+", drive.strip("\\/"))) + sep
+    else:
+        head = rf"(?<![{_PATH_CHAR}.~-])/"
+
+    def part(name: str) -> str:
+        encoded = quote(name)
+        return re.escape(name) if encoded == name else f"(?:{re.escape(name)}|{re.escape(encoded)})"
+
+    body = sep.join(part(x) for x in parts[1:])
+    insensitive = isinstance(home, PureWindowsPath) or sys.platform == "darwin"
+    return re.compile(head + body + rf"(?![{_PATH_CHAR}-])", re.IGNORECASE if insensitive else 0)
+
+
+class PathDisplay:
+    """Shows paths relative to home as ~ so reports don't leak usernames.
+
+    Calling it formats one path. `text()` does the same for a home path that sits inside a
+    longer string, such as a command line or a hook command.
+    """
+
+    def __init__(self, home: Path, project: Path | None = None, aliases: Iterable[Path] = ()):
         self.home = home
         self.project = project
+        # Other spellings of the same folder, such as the path before symlinks were resolved.
+        self.homes = [home] + [a for a in aliases if a != home]
+        self._patterns = [pat for pat in (_home_pattern(h) for h in self.homes) if pat is not None]
 
     def __call__(self, p: Path | str) -> str:
-        p = Path(p)
-        if self.project is not None:
+        p = type(self.home)(p)
+        # A project that is the home folder itself is shown as ~, never by its name.
+        if self.project is not None and self.project not in self.homes:
             if p == self.project:
                 return "."
             if p.is_relative_to(self.project):
-                return "./" + str(p.relative_to(self.project))
-        if p.is_relative_to(self.home):
-            return "~/" + str(p.relative_to(self.home))
-        return str(p)
+                return "./" + p.relative_to(self.project).as_posix()
+        for home in self.homes:
+            if p == home:
+                return "~"
+            if p.is_relative_to(home):
+                return "~/" + p.relative_to(home).as_posix()
+        return self.text(str(p))
+
+    def text(self, value: str) -> str:
+        """Replace every spelling of the home folder inside `value` with ~."""
+        for pat in self._patterns:
+            value = pat.sub("~", value)
+        return value
