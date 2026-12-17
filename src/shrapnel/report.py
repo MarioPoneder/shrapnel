@@ -205,21 +205,50 @@ def render_markdown(report: Report) -> str:
 
 
 def diff(old: dict, new: dict) -> str:
-    """Markdown summary of what changed between two JSON reports."""
+    """Markdown summary of what changed between two JSON reports.
+
+    The reports may come from different shrapnel versions, or from somewhere else entirely.
+    Each must be an object with a list of findings and a list of agents; saying "no changes"
+    about a file that is not a report would mislead. Inside those lists, an entry of the
+    wrong type or with fields missing is tolerated.
+    """
+    for report in (old, new):
+        if not (isinstance(report, dict) and isinstance(report.get("findings"), list) and isinstance(report.get("agents"), list)):
+            raise ValueError("not a shrapnel JSON report")
+
+    def dicts(value: object) -> list[dict]:
+        return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+    def strings(value: object) -> list[str]:
+        return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
     def fkey(f: dict) -> str:
-        return f"{f['rule']}|{f['agent']}|{f['title']}|{f.get('source', '')}"
+        return f"{f.get('rule')}|{f.get('agent')}|{f.get('title')}|{f.get('source', '')}"
 
     def skey(s: dict) -> str:
-        return f"{s['agent']}|{s['name']}|{s['scope']}"
+        return f"{s.get('agent')}|{s.get('name')}|{s.get('scope')}"
 
-    old_f = {fkey(f): f for f in old.get("findings", [])}
-    new_f = {fkey(f): f for f in new.get("findings", [])}
-    old_s = {skey(s): s for a in old.get("agents", []) for s in a.get("mcp_servers", [])}
-    new_s = {skey(s): s for a in new.get("agents", []) for s in a.get("mcp_servers", [])}
+    def rank(f: dict) -> int:
+        try:
+            return Severity(f.get("severity")).rank
+        except ValueError:
+            return -1
+
+    def server(s: dict) -> str:
+        return f"{prose(s.get('agent'))} / {prose(s.get('name'))} ({prose(s.get('scope'))})"
+
+    old_f = {fkey(f): f for f in dicts(old.get("findings"))}
+    new_f = {fkey(f): f for f in dicts(new.get("findings"))}
+    old_s = {skey(s): s for a in dicts(old.get("agents")) for s in dicts(a.get("mcp_servers"))}
+    new_s = {skey(s): s for a in dicts(new.get("agents")) for s in dicts(a.get("mcp_servers"))}
 
     out, w = _lines()
     w(f"# Blast radius changes: {prose(old.get('generated_at'))} to {prose(new.get('generated_at'))}")
     w("")
+    if old.get("tool_version") != new.get("tool_version"):
+        w(f"The reports come from different shrapnel versions ({prose(old.get('tool_version'))} and "
+          f"{prose(new.get('tool_version'))}). A finding whose wording changed between them shows up as resolved and as new.")
+        w("")
     sections = [
         ("New findings", [new_f[k] for k in new_f.keys() - old_f.keys()]),
         ("Resolved findings", [old_f[k] for k in old_f.keys() - new_f.keys()]),
@@ -227,15 +256,52 @@ def diff(old: dict, new: dict) -> str:
     for title, items in sections:
         w(f"## {title} ({len(items)})")
         w("")
-        for f in sorted(items, key=lambda f: (-Severity(f["severity"]).rank, f["rule"])):
-            w(f"- **{prose(f['severity'].upper())}** {prose(f['rule'])} {prose(f['agent'])}: {prose(f['title'])}")
+        for f in sorted(items, key=lambda f: (-rank(f), str(f.get("rule")), str(f.get("title")))):
+            w(f"- **{prose(str(f.get('severity')).upper())}** {prose(f.get('rule'))} {prose(f.get('agent'))}: {prose(f.get('title'))}")
         w("")
+
     added = sorted(new_s.keys() - old_s.keys())
     removed = sorted(old_s.keys() - new_s.keys())
     w(f"## MCP servers added ({len(added)}) and removed ({len(removed)})")
     w("")
-    for word, servers, keys in (("added", new_s, added), ("removed", old_s, removed)):
-        for k in keys:
-            w(f"- {word}: {prose(servers[k]['agent'])} / {prose(servers[k]['name'])} ({prose(servers[k]['scope'])})")
+    for k in added:
+        w(f"- added: {server(new_s[k])}")
+    for k in removed:
+        w(f"- removed: {server(old_s[k])}")
+    w("")
+
+    # A server that keeps its name can still become a different program, or stop asking.
+    changed: list[str] = []
+    for k in sorted(new_s.keys() & old_s.keys()):
+        before, after = old_s[k], new_s[k]
+        what = []
+        if before.get("target") != after.get("target"):
+            what.append(f"runs {code(after.get('target'))}, was {code(before.get('target'))}")
+        for field, on, off in (("auto_approved", "now runs without asking", "no longer runs without asking"),
+                               ("enabled", "now enabled", "now disabled")):
+            if bool(before.get(field)) != bool(after.get(field)):
+                what.append(on if after.get(field) else off)
+        if strings(before.get("inline_secret_keys")) != strings(after.get("inline_secret_keys")):
+            what.append("literal credentials changed")
+        if what:
+            changed.append(f"- changed: {server(after)}: {'; '.join(what)}")
+    w(f"## MCP servers changed ({len(changed)})")
+    w("")
+    for line in changed:
+        w(line)
+    w("")
+
+    # Allow rules, per agent. Most are not findings, so they would otherwise change unseen.
+    old_rules = {str(a.get("agent")): strings(a.get("allow_rules")) for a in dicts(old.get("agents"))}
+    new_rules = {str(a.get("agent")): strings(a.get("allow_rules")) for a in dicts(new.get("agents"))}
+    rule_lines = []
+    for agent in sorted(old_rules.keys() | new_rules.keys()):
+        before, after = old_rules.get(agent, []), new_rules.get(agent, [])
+        rule_lines += [f"- added: {prose(agent)} {code(r)}" for r in after if r not in before]
+        rule_lines += [f"- removed: {prose(agent)} {code(r)}" for r in before if r not in after]
+    w(f"## Allow rules added or removed ({len(rule_lines)})")
+    w("")
+    for line in rule_lines:
+        w(line)
     w("")
     return "\n".join(out)
