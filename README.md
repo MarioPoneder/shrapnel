@@ -88,6 +88,14 @@ A repository can carry agent settings that apply to everyone who opens it: share
 - run: shrapnel scan --fail-on high
 ```
 
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The scan finished and nothing reached the `--fail-on` level |
+| 1 | A finding is at or above the `--fail-on` level |
+| 2 | The scan is incomplete: a config file could not be read (SH015), the project or home folder does not exist, or shrapnel failed. This wins over 1, with or without `--fail-on` |
+
+A config file that cannot be parsed is never read as "nothing to see". The first line of the report says `INCOMPLETE`, the agent is tagged `config unreadable`, and each file is a finding with the reason and position, never its content.
+
 ## Rules
 
 | Rule | What it flags |
@@ -106,6 +114,7 @@ A repository can carry agent settings that apply to everyone who opens it: share
 | SH012 | An MCP server lets the agent send, move money, delete or change code **without asking**, for example "Claude Code can send email through 'gmail' without asking" |
 | SH013 | The same, but each call asks you first. The prompt is the only check |
 | SH014 | An enabled plugin runs hook commands |
+| SH015 | A config file exists but could not be read or parsed, so the report is incomplete |
 
 Severity rises when an agent can act without asking, because then an injected instruction needs no help from you.
 
@@ -155,6 +164,8 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 | VS Code | `.vscode/mcp.json` | MCP servers only |
 
 Config formats follow each vendor's documentation as of December 2026. Agents change their formats often. If shrapnel misreads your setup, please open an issue.
+
+Files are read as the agent reads them. Claude Code settings are strict JSON, so a comment or a trailing comma there is reported as unreadable, as Claude Code itself does. VS Code, Gemini CLI and Cursor files may hold comments and trailing commas. A byte order mark is accepted everywhere. A file over 32 MiB, a folder, a device or a FIFO in place of a config file is reported and not opened.
 
 ## What it will not do
 

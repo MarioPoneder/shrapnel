@@ -2,6 +2,11 @@
 
 Coverage here is narrower than for Claude Code and Codex: MCP servers plus the
 few permission keys listed below. Each profile says so in its notes.
+
+These three are read leniently: comments and trailing commas are removed when strict JSON
+parsing fails. VS Code's own files are JSON with comments, Gemini CLI strips comments from
+settings.json before parsing, and Cursor is built on VS Code. Reading a file the agent
+would reject over-reports; skipping a file the agent accepts would hide what it allows.
 """
 
 from __future__ import annotations
@@ -20,12 +25,12 @@ def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
     if ctx.project:
         paths.append(("project", ctx.project / ".cursor" / "mcp.json"))
     for scope, path in paths:
-        if (data := read_json(path)) is not None:
+        if (data := read_json(path, lenient=True)) is not None:
             profile.config_files.append(ctx.show(path))
             profile.mcp_servers += parse_servers(ctx, "Cursor", data.get("mcpServers"), scope, path)
 
     cli = ctx.home / ".cursor" / "cli-config.json"
-    if (data := read_json(cli)) is not None:
+    if (data := read_json(cli, lenient=True)) is not None:
         profile.config_files.append(ctx.show(cli))
         perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
         allow = [r for r in perms.get("allow", []) or [] if isinstance(r, str)]
@@ -54,7 +59,7 @@ def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
     if ctx.project:
         paths.append(("project", ctx.project / ".gemini" / "settings.json"))
     for scope, path in paths:
-        data = read_json(path)
+        data = read_json(path, lenient=True)  # Gemini CLI strips comments before it parses
         if data is None:
             continue
         profile.config_files.append(ctx.show(path))
@@ -75,7 +80,7 @@ def scan_vscode(ctx: ScanContext) -> AgentProfile | None:
     if not ctx.project:
         return None
     path = ctx.project / ".vscode" / "mcp.json"
-    data = read_json(path)
+    data = read_json(path, lenient=True)  # VS Code reads its JSON files with comments and trailing commas
     if data is None:
         return None
     profile = AgentProfile(
