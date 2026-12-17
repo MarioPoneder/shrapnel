@@ -163,6 +163,7 @@ Config formats follow each vendor's documentation as of December 2026. Agents ch
 - **It does not judge intent.** shrapnel reports what an agent is allowed to do. It cannot tell whether an MCP server is malicious, and it does not scan tool descriptions or skills for injected text.
 - **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), server-managed policy fetched at login, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
 - **It does not list a server's live tools.** What a server can do comes from the catalogue, your rules or a guess, as described above.
+- **It does not trust what it prints.** Server names, commands, hook commands and rules come from config files, and a cloned repository writes its own. Control characters, bidi controls, zero-width characters and lone surrogates are spelled out, for example as `<U+001B>`, so a value cannot move the cursor, erase a line or hide text. In the Markdown report values are escaped or put in code spans, so they cannot add headings, table cells, links, images or HTML. The JSON output keeps the raw values, escaped by JSON.
 
 ## Development
 

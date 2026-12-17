@@ -26,6 +26,7 @@ These are not vulnerabilities, but we want to hear about them as bugs:
 
 ## Known limits
 
+- Values from config files are escaped in the Markdown report, but two things are left as they are: a bare URL, which some viewers turn into a link, and `*` or `_`, which can change emphasis. Neither can hide where a link goes.
 - What an MCP server can do comes from a small catalogue, from tool names in the agent's rules, or from a guess based on the server's name. shrapnel never lists a server's live tools, so a server that is renamed or wrapped can be misjudged.
 - Codex skips the approval prompt for tools a server labels read-only. shrapnel cannot see those labels, so a server that labels a sending tool read-only would be reported as asking when it does not.
 - Codex plugins installed from a remote ChatGPT plugin service are not in the local cache and are not read.
