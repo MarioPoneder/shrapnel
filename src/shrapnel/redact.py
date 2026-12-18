@@ -5,11 +5,19 @@ Three questions are kept apart, because mixing them is how a secret gets printed
 1. Is this a place where a credential belongs? After a secret-named flag, under a
    secret-named key, in a header value, in a URL's userinfo. Then the whole value is hidden,
    to the end of the argument, whatever it looks like.
-2. Is the whole value a strict pointer to a secret kept elsewhere, such as ${NAME}, $NAME,
-   %NAME% or op://...? Only then is it shown.
+2. Is the whole value a pointer to a secret kept elsewhere, in a form that cannot be
+   mistaken for the secret: ${NAME}, ${env:NAME}, ${input:id}, {env:NAME}, $env:NAME,
+   op://...? Only then is it shown. $NAME and %NAME% are shown in shell text only (a hook
+   command, a permission rule), where a shell expands them. In an argument list nothing
+   expands them, so there they may be the value itself.
 3. Does it look like a real credential? Only that decides whether SH002 is raised. A
    placeholder, a short value, a file path or a name that is merely about a secret can stop
    the finding. It never brings a value back on screen.
+
+There is also a floor. scrub_args() and scrub_url() existed before this module, and whatever
+those older versions kept out of their output, these keep out too, by construction: the old
+decision is worked out next to the new one and the stricter of the two is applied. The only
+thing shown that the old code hid is a whole-value pointer in one of the forms above.
 
 Nothing here prints or returns a secret value. Every pattern is bounded or anchored, and text
 is walked once, so hostile input costs linear time.
@@ -130,13 +138,16 @@ def _redact_shapes(text: str) -> tuple[str, int]:
 
 # ---------------------------------------------------------------- question 2: pointers
 
-# The only values shown in a credential's place: the whole value names where the secret is.
-# $NAME and %NAME% must be upper case, as variables that hold secrets are; "$uperS3cret" and
-# "%pw%" are passwords. ${input:id} is how VS Code asks the user.
+# The only values shown in a credential's place: the whole value names where the secret is,
+# in a form that cannot be the secret itself. ${input:id} is how VS Code asks the user.
 _POINTER = re.compile(
     r"^(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$\{(?:env|input):[A-Za-z0-9_.-]+\}|\{env:[A-Za-z0-9_.-]+\}"
-    r"|\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%|\$env:[A-Za-z_][A-Za-z0-9_]*|op://\S+)$"
+    r"|\$env:[A-Za-z_][A-Za-z0-9_]*|op://\S+)$"
 )
+# In shell text a shell expands these. They must be upper case, as variables that hold
+# secrets are: "$uperS3cret" and "%pw%" are passwords. In an argument list nothing expands
+# them and "$SECRET1" can be the password, so there they are hidden.
+_SHELL_VARIABLE = re.compile(r"^(\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%)$")
 
 
 def _bare(value: str) -> str:
@@ -150,10 +161,16 @@ def is_pointer(value: str) -> bool:
     return bool(_POINTER.match(_bare(value)))
 
 
-def _may_show(value: str) -> bool:
-    """A pointer, or the `*` of a permission rule pattern, which stands for any text."""
-    v = _bare(value).rstrip(")")
-    return is_pointer(value) or bool(v) and set(v) <= {"*"}
+def _may_show(value: str, shell: bool) -> bool:
+    """What may be printed in a credential's place.
+
+    Everywhere: a pointer. In shell text also $NAME and %NAME%, and the `*` of a permission
+    rule pattern, which stands for any text.
+    """
+    if is_pointer(value):
+        return True
+    v = _bare(value)
+    return shell and bool(_SHELL_VARIABLE.match(v) or (v.rstrip(")") and set(v.rstrip(")")) <= {"*"}))
 
 
 # ---------------------------------------------------------------- question 3: is it a credential
@@ -349,8 +366,14 @@ def url_has_credential(url: str) -> bool:
 
 
 def scrub_url(url: str) -> str:
-    """Drop userinfo, query string and fragment, which often carry tokens, and token-like path segments."""
-    return _scrub_url(url, text=False)[0]
+    """Drop userinfo, query string and fragment, which often carry tokens, and token-like path segments.
+
+    The old rule for a login, anything between "//" and the next "@", is applied to the whole
+    text before this module's own reading and again after it. So a login is hidden wherever
+    it stands, as it always was: after three slashes, with no scheme, in the middle of a path.
+    """
+    hidden = "//" + REDACTED + "@"
+    return _OLD_LOGIN.sub(hidden, _scrub_url(_OLD_LOGIN.sub(hidden, url), text=False)[0])
 
 
 # ---------------------------------------------------------------- question 1: where a credential belongs
@@ -454,7 +477,7 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
             state["after"] = "rest" if word[end] == ":" and state["first"] else ("next" if word[end] == "=" else None)
             state["key"] = key
             return word, False
-        if _may_show(value) or (_words(key) == ["PWD"] and _FILE_PATH.match(_bare(value))):  # PWD=/srv/app is a folder
+        if _may_show(value, state["shell"]) or (_words(key) == ["PWD"] and _FILE_PATH.match(_bare(value))):  # PWD=/srv/app is a folder
             return word, False
         return word[:end + 1] + REDACTED, looks_like_inline_secret(key, _bare(value))
     if scheme:
@@ -464,7 +487,7 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
     return out, bool(hits)
 
 
-def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], bool]:
+def _scrub_sequence(words: list[str], depth: int, shell: bool) -> tuple[list[str | None], bool]:
     """Hide credentials in a run of words: arguments, or the words of one command line.
 
     Returns the words to print (None for one that is dropped) and whether a credential was
@@ -472,7 +495,7 @@ def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], boo
     """
     out: list[str | None] = []
     found = False
-    state = {"after": None, "key": "", "first": True, "program": _program(words[0]) if words else ""}
+    state = {"after": None, "key": "", "first": True, "shell": shell, "program": _program(words[0]) if words else ""}
     login_seen = False
     i = 0
     while i < len(words):
@@ -486,7 +509,7 @@ def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], boo
                 out.append(rest[0])
                 rest = rest[1:]
             value = " ".join(rest)
-            if len(rest) == 1 and _may_show(value):
+            if len(rest) == 1 and _may_show(value, shell):
                 out.append(value)
             else:
                 out.append(REDACTED)
@@ -494,11 +517,17 @@ def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], boo
             out += [None] * (len(rest) - 1)
             break
         if after in ("next", "userpass"):
-            if _may_show(word):
+            if _may_show(word, shell):
                 out.append(word)
             elif after == "userpass" and ":" in word:
                 out.append(word.split(":", 1)[0] + ":" + REDACTED)  # curl -u name:password
                 found = True
+            elif _FLAG.match(_dashes(word)):
+                # A flag where the value was expected: --no-auth --token VALUE. Whichever flag
+                # the value belongs to, it must not be the one word left showing, so the flag
+                # is hidden as the value it may be and the word after it is hidden as well.
+                out.append(REDACTED)
+                state["after"], state["key"] = "next", (word if _secret_flag(word) else key)
             else:
                 out.append(REDACTED)
                 found = found or looks_like_inline_secret(key, _bare(word))
@@ -519,12 +548,12 @@ def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], boo
             state["after"], state["key"] = "next", "password"
         elif depth < 4 and len(word) >= 2 and word[0] in "\"'" and _closing_quote(word, 0) == len(word) - 1:
             # A quoted stretch is one argument: a header, or a command line handed to a shell.
-            inner, hit = _scrub_argument(word[1:-1], depth + 1)
+            inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
             out.append(word[0] + inner + word[0])
             found = found or hit
         elif depth < 4 and not _SCHEME.match(word) and len(_split(word)) > 3:
             # An argument that is itself several words: `sh -c "..."`, "Authorization: Bearer x".
-            inner, hit = _scrub_argument(word, depth + 1)
+            inner, hit = _scrub_argument(word, depth + 1, shell)
             out.append(inner)
             found = found or hit
         else:
@@ -541,28 +570,28 @@ def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], boo
             pipe = max(k for k in range(at) if words[k] == "|")
             start = max((k for k in range(pipe) if words[k] in ("echo", "printf")), default=-1)
             for k in range(start + 1, pipe) if start >= 0 else ():
-                if not words[k].startswith("-") and not _may_show(words[k]) and out[k] is not None:
+                if not words[k].startswith("-") and not _may_show(words[k], shell) and out[k] is not None:
                     out[k] = REDACTED
                     found = found or (not is_reference(_bare(words[k])) and len(_bare(words[k])) >= 8)
             break  # one login per command line is enough to look at
     return out, found
 
 
-def _scrub_argument(text: str, depth: int) -> tuple[str, bool]:
+def _scrub_argument(text: str, depth: int, shell: bool) -> tuple[str, bool]:
     """One argument made of several words. `API_KEY=value with spaces` is hidden to its end."""
     key = _KEY_RUN.match(text)
     if key and text.startswith("=", key.end()) and _secret_key(key.group(0)):
         value = text[key.end() + 1:]
-        if not value or _may_show(value):
+        if not value or _may_show(value, shell):
             return text, False
         return text[:key.end() + 1] + REDACTED, looks_like_inline_secret(key.group(0), _bare(value))
-    return _scrub_level(text, depth)
+    return _scrub_level(text, depth, shell)
 
 
-def _scrub_level(text: str, depth: int = 0) -> tuple[str, bool]:
+def _scrub_level(text: str, depth: int, shell: bool) -> tuple[str, bool]:
     """Hide credentials in free text: a hook command, a whole command line, a header."""
     parts = _split(text)
-    words, found = _scrub_sequence(parts[1::2], depth)
+    words, found = _scrub_sequence(parts[1::2], depth, shell)
     out: list[str] = []
     for space, word in zip(parts[0::2], words):
         if word is not None:
@@ -573,12 +602,17 @@ def _scrub_level(text: str, depth: int = 0) -> tuple[str, bool]:
 
 
 def scrub_text(text: str) -> str:
-    """Hide secrets in free text such as a hook command or a whole command line."""
-    return _scrub_level(text)[0]
+    """Hide secrets in shell text: a hook command, the command inside a permission rule.
+
+    Shown in a credential's place here, and only here: $NAME and %NAME%, which a shell
+    expands, a `*` pattern, and the word after a flag that takes no credential, such as
+    --password-stdin or --token-file.
+    """
+    return _scrub_level(text, 0, shell=True)[0]
 
 
 def text_has_credential(text: str) -> bool:
-    return _scrub_level(text)[1]
+    return _scrub_level(text, 0, shell=True)[1]
 
 
 _RULE = re.compile(r"^(\s*[A-Za-z_][A-Za-z0-9_]*\s*\()(.*)(\)\s*)$", re.DOTALL)
@@ -599,8 +633,70 @@ def rule_has_credential(rule: str) -> bool:
     return text_has_credential(m.group(2) if m else rule)
 
 
+# ---------------------------------------------------------------- the floor: what the old code hid
+
+# The patterns and rules scrub_args() and scrub_url() had before this module existed, kept
+# word for word. They are not used to decide anything new. They say what the old code hid, so
+# that the new code can be held to hiding at least that.
+_OLD_SECRET_NAME = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH|BEARER|COOKIE)",
+    re.IGNORECASE,
+)
+_OLD_SECRET_VALUE = re.compile(
+    r"^(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+)
+_OLD_LOGIN = re.compile(r"//[^/@]+@")
+
+
+def _old_inline_secret(key: str, value: str) -> bool:
+    v = value.strip()
+    if not v or INDIRECT.match(v):
+        return False
+    if _OLD_SECRET_VALUE.match(v):
+        return True
+    return bool(_OLD_SECRET_NAME.search(key)) and len(v) >= 12 and " " not in v
+
+
+def _old_decisions(args: list[str]) -> list[str | None]:
+    """For each argument, what the old scrub_args() hid: "whole", "value" (after the first =) or nothing."""
+    out: list[str | None] = []
+    hide_next = False
+    for a in args:
+        if hide_next:
+            out.append("whole")
+            hide_next = False
+            continue
+        if "=" in a:
+            k, _, v = a.partition("=")
+            if _old_inline_secret(k, v):
+                out.append("value")
+                continue
+        if _OLD_SECRET_VALUE.match(a):
+            out.append("whole")
+            continue
+        if a.startswith("-") and _OLD_SECRET_NAME.search(a):
+            hide_next = True
+        out.append(None)
+    return out
+
+
 def _scrub_args(args: list[str]) -> tuple[list[str], bool]:
-    words, found = _scrub_sequence(list(args), 0)
+    args = list(args)
+    words, found = _scrub_sequence(args, 0, shell=False)
+    # The floor. Where the old code hid an argument, or the part after its first "=", so does
+    # this, whatever the reading above concluded. A whole-value pointer is the one exception.
+    for i, hidden in enumerate(_old_decisions(args)):
+        if hidden is None or words[i] is None or words[i] == REDACTED:
+            continue
+        if hidden == "whole":
+            if not is_pointer(args[i]):
+                words[i] = REDACTED
+        else:
+            key, _, value = args[i].partition("=")
+            if not is_pointer(value):
+                words[i] = _scrub_level(key, 1, shell=False)[0] + "=" + REDACTED
     return [w for w in words if w is not None], found
 
 

@@ -145,15 +145,16 @@ def test_the_value_is_hidden_to_the_end_of_its_argument():
 
 def test_a_flag_with_an_inline_value_does_not_expose_the_next_one():
     # Before, "--password=x" marked the next argument as the secret, so "--token" was hidden
-    # and the token after it was printed.
+    # and the token after it was printed. The token is hidden now. The word "--token" stays
+    # hidden as well: nothing the old code kept out of its output is put back.
     assert scrub_args(["srv", "--password=short", "--token", "tokenvalue1234"]) == \
-        ["srv", "--password=<redacted>", "--token", "<redacted>"]
+        ["srv", "--password=<redacted>", "<redacted>", "<redacted>"]
 
 
 # ---------------------------------------------------------------- question 2: only a strict pointer is shown
 
 
-@pytest.mark.parametrize("pointer", ["${STRIPE_KEY}", "$STRIPE_KEY", "%STRIPE_KEY%", "${env:STRIPE_KEY}", "{env:STRIPE_KEY}",
+@pytest.mark.parametrize("pointer", ["${STRIPE_KEY}", "${env:STRIPE_KEY}", "{env:STRIPE_KEY}",
                                      "${input:stripe-key}", "$env:STRIPE_KEY", "op://vault/stripe/key"])
 def test_a_strict_pointer_is_shown_and_not_reported(pointer):
     assert scrub_args(["srv", "--api-key", pointer]) == ["srv", "--api-key", pointer]
@@ -163,7 +164,7 @@ def test_a_strict_pointer_is_shown_and_not_reported(pointer):
         f"curl -H 'Authorization: Bearer {pointer}' https://x.example/"
 
 
-@pytest.mark.parametrize("value", ["none", "true", "0", "48291", "<your-key>", "xxxxxxxx", "$mixedCase1", "%lower%", "${A}b",
+@pytest.mark.parametrize("value", ["none", "true", "0", "48291", "<your-key>", "xxxxxxxx", "$mixedCase1", "%lower%", "${A}b", "$STRIPE_KEY", "%STRIPE_KEY%",
                                    "${VAR:-fallback}", "$(cat key)", "`cat key`", "-dash", "*x"])
 def test_nothing_else_is_shown_in_a_credentials_place(value):
     assert scrub_args(["srv", "--api-key", value]) == ["srv", "--api-key", "<redacted>"]
@@ -171,10 +172,14 @@ def test_nothing_else_is_shown_in_a_credentials_place(value):
 
 
 def test_flags_whose_next_word_is_not_the_credential():
-    # --password-stdin reads it from standard input; --token-file names a file.
+    # --password-stdin reads it from standard input; --token-file names a file. In shell text
+    # the word after such a flag is shown. In an argument list the old code hid it, so it
+    # stays hidden there, and in neither place is it reported.
     for args in (["login", "--password-stdin", "ghcr.io"], ["--token-file", "/run/secrets/t"], ["--secret-name", "prod"],
                  ["--password-fd", "3"], ["--token-env", "GH_TOKEN"]):
-        assert scrub_args(["srv", *args]) == ["srv", *args]
+        text = "srv " + " ".join(args)
+        assert scrub_text(text) == text and not text_has_credential(text)
+        assert scrub_args(["srv", *args]) == ["srv", *args[:-1], "<redacted>"]
         assert not args_have_credential("srv", args)
 
 
@@ -371,7 +376,9 @@ def test_commands_without_a_credential_raise_nothing(tmp_path):
     assert not [f for f in report.findings if f.rule == "SH002"]
     cc = report.agents[0]
     assert cc.allow_rules == RULES_WITHOUT_A_SECRET and cc.hooks[0].command == login
-    assert "ghcr.io" in cc.mcp_servers[0].target and "<redacted>" not in cc.mcp_servers[0].target
+    # The same command as a server's argument: nothing expands $CR_PAT there, so it is hidden,
+    # and the registry host is not mistaken for a secret.
+    assert cc.mcp_servers[0].target == "sh -c 'echo <redacted> | docker login -u bob --password-stdin ghcr.io'"
 
 
 def test_settings_of_the_wrong_type_do_not_stop_the_scan(tmp_path):
