@@ -11,6 +11,13 @@ from .model import Finding, Severity
 from .util import PathDisplay
 
 
+# Environment variables that point at the current user's own files.
+_OWN_HOME_VARIABLES = {
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+    "CODEX_HOME", "CLOUDSDK_CONFIG", "GH_CONFIG_DIR", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG", "DOCKER_CONFIG",
+}
+
+
 @dataclass
 class ScanContext:
     home: Path
@@ -27,10 +34,15 @@ class ScanContext:
     @classmethod
     def from_env(cls, home: Path | None = None, project: Path | None = None) -> "ScanContext":
         given = (home or Path.home()).absolute()
+        environ = dict(os.environ)
+        if home is not None:
+            # Another home was asked for. Variables that say where this user's files are would
+            # lead the scan back out of it, so they are left behind.
+            environ = {k: v for k, v in environ.items() if k.upper() not in _OWN_HOME_VARIABLES}
         return cls(
             home=given.resolve(),
             project=project.resolve() if project else None,
-            environ=dict(os.environ),
+            environ=environ,
             home_aliases=[given],
         )
 

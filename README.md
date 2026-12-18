@@ -146,7 +146,7 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 
 ## What it reads
 
-Files are looked for where each platform puts them. Claude Code managed settings are read from `/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on Linux and `C:\Program Files\ClaudeCode` on Windows, with the drop-in files in `managed-settings.d/`, and from Claude Code's cached copy of server-managed settings (`remote-settings.json`), which replaces them when it sets anything. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move the per-user files, and shrapnel follows them. Credential files are also looked for under `%APPDATA%` on Windows (gcloud, GitHub CLI) and where `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `KUBECONFIG` and `DOCKER_CONFIG` point.
+Files are looked for where each platform puts them. Claude Code managed settings are read from `/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on Linux and `C:\Program Files\ClaudeCode` on Windows, with the drop-in files in `managed-settings.d/`, and from Claude Code's cached copy of server-managed settings (`remote-settings.json`), which replaces them when it sets anything. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move the per-user files, and shrapnel follows them. With `--home` the scan stays inside the folder given: these variables, `%APPDATA%` and the ones below describe your own files and are then ignored. Credential files are also looked for under `%APPDATA%` on Windows (gcloud, GitHub CLI) and where `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `KUBECONFIG` and `DOCKER_CONFIG` point.
 
 | Agent | Files | Coverage |
 | --- | --- | --- |

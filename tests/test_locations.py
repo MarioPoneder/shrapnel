@@ -164,3 +164,40 @@ def test_environment_variables_that_move_credential_files(tmp_path):
     kinds = [c.kind for c in scan(home, env=env, platform=platform).credential_files]
     assert sorted(kinds) == ["AWS access keys", "Codex login", "Docker registry login", "GitHub CLI token",
                              "Google Cloud credentials", "Kubernetes cluster access", "Kubernetes cluster access"]
+
+
+def test_a_given_home_keeps_the_scan_inside_it(tmp_path, monkeypatch, capsys):
+    # `--home other` scans that folder. The caller's own %APPDATA%, CODEX_HOME and the like
+    # point at the caller's files and must not be followed.
+    from shrapnel.cli import main
+
+    fixture, mine = tmp_path / "fixture", tmp_path / "mine"
+    (fixture / ".claude").mkdir(parents=True)
+    write(mine / "Roaming" / "gcloud" / "application_default_credentials.json", "{}")
+    write(mine / "Roaming" / "GitHub CLI" / "hosts.yml", "oauth_token: x\n")
+    write(mine / "codex" / "config.toml", 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n')
+    write(mine / "claude" / "settings.json", BYPASS)
+    write(mine / "aws", "[default]\n")
+    monkeypatch.setattr("os.environ", {
+        "PATH": "/bin", "APPDATA": str(mine / "Roaming"), "AppData": str(mine / "Roaming"), "CODEX_HOME": str(mine / "codex"),
+        "CLAUDE_CONFIG_DIR": str(mine / "claude"), "AWS_SHARED_CREDENTIALS_FILE": str(mine / "aws"), "XDG_CONFIG_HOME": str(mine / "Roaming"),
+    })
+    ctx = ScanContext.from_env(home=fixture, project=None)
+    report = run(ctx)
+    assert report.credential_files == [] and report.findings == [f for f in report.findings if f.rule == "SH007"]
+    assert [a.agent for a in report.agents] == ["Claude Code"]
+    assert main(["scan", "--no-project", "--home", str(fixture), "--format", "json"]) == 0
+    assert "mine" not in capsys.readouterr().out
+    # Without --home the same variables are followed, as before.
+    monkeypatch.setattr("pathlib.Path.home", lambda: fixture)
+    assert "CODEX_HOME" in ScanContext.from_env().environ
+
+
+def test_a_foreign_home_with_an_empty_environment(tmp_path):
+    # How muster calls it: another user's home folder, nothing from the environment.
+    home = tmp_path / "other"
+    write(home / "AppData" / "Roaming" / "gcloud" / "application_default_credentials.json", "{}")
+    write(home / ".claude" / "settings.json", BYPASS)
+    report = scan(home, env={}, platform="win32")
+    assert [c.path for c in report.credential_files] == ["~/AppData/Roaming/gcloud/application_default_credentials.json"]
+    assert "SH001" in rules(report)
