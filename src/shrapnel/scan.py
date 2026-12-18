@@ -37,7 +37,11 @@ def run(ctx: ScanContext) -> Report:
     with collect_unreadable(ctx.unreadable):
         for reader in READERS:
             seen = len(ctx.unreadable)
-            profile = reader(ctx)
+            try:
+                profile = reader(ctx)
+            except Exception as e:  # one agent's config must not cost the report on the others
+                profile = None
+                ctx.unreadable.append(_failure(e))
             missed = ctx.unreadable[seen:]
             name = profile.agent if profile is not None else _AGENT_OF.get(reader, "unknown agent")
             if profile is None and missed:
@@ -54,7 +58,11 @@ def run(ctx: ScanContext) -> Report:
                     mcp_findings(ctx, a.agent, server)
 
         seen = len(ctx.unreadable)
-        creds = find_credential_files(ctx)
+        try:
+            creds = find_credential_files(ctx)
+        except Exception as e:
+            creds = []
+            ctx.unreadable.append(_failure(e))
         for path, reason in ctx.unreadable[seen:]:
             unreadable.append(_could_not_read(ctx, None, "all agents", path, reason))
     env_names = secret_env_names(ctx)
@@ -105,9 +113,20 @@ def run(ctx: ScanContext) -> Report:
     )
 
 
+def _failure(e: Exception) -> tuple[object, str]:
+    """What stopped a reader, as an unreadable entry: the file when the error names one."""
+    if isinstance(e, PermissionError) and e.filename:
+        return e.filename, "permission denied"
+    if isinstance(e, OSError) and e.filename:
+        return e.filename, f"could not be opened ({e.strerror or type(e).__name__})"
+    # A setting of a type no reader expected. The message could quote the file, so only the
+    # kind of error is kept.
+    return "", f"a setting could not be interpreted ({type(e).__name__}); the rest of this agent's configuration was not read"
+
+
 def _could_not_read(ctx: ScanContext, profile: AgentProfile | None, agent: str, path, reason: str) -> UnreadableFile:
     """Record one unusable file as a finding and on the agent's profile."""
-    shown = ctx.show(path)
+    shown = ctx.show(path) if path else "its configuration"
     if profile is not None:
         profile.notes.append(f"could not read {shown}: {reason}")
     detail = ("shrapnel found this file but could not use it, so whatever it allows is missing from this "

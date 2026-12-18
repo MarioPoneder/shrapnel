@@ -20,7 +20,9 @@ def _counts(report: Report) -> dict[str, int]:
 
 
 UNPROMPTED_RULES = {"SH001", "SH003", "SH006", "SH012"}
-CROSS_AGENT_RULES = {"SH009", "SH010"}
+# Listed below the agents in the short output, every one of them: credential findings, which
+# belong to no single agent, and unreadable files, which must not hide behind "... 3 more".
+CROSS_AGENT_RULES = {"SH009", "SH010", "SH015"}
 
 
 def _incomplete(report: Report, lead: str) -> str:

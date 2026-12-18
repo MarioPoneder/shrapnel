@@ -94,7 +94,7 @@ A repository can carry agent settings that apply to everyone who opens it: share
 | 1 | A finding is at or above the `--fail-on` level |
 | 2 | The scan is incomplete: a config file could not be read (SH015), the project or home folder does not exist, or shrapnel failed. This wins over 1, with or without `--fail-on` |
 
-A config file that cannot be parsed is never read as "nothing to see". The first line of the report says `INCOMPLETE`, the agent is tagged `config unreadable`, and each file is a finding with the reason and position, never its content.
+A config file that cannot be parsed is never read as "nothing to see". The first line of the report says `INCOMPLETE`, the agent is tagged `config unreadable`, and each file is a finding with the reason and position, never its content. Every such file has its own line in the short output. If one agent's configuration cannot be interpreted at all, that agent is reported as unreadable and the others are still scanned.
 
 ## Rules
 
@@ -165,7 +165,7 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 
 Config formats follow each vendor's documentation as of December 2026. Agents change their formats often. If shrapnel misreads your setup, please open an issue.
 
-Files are read as the agent reads them. Claude Code settings are strict JSON, so a comment or a trailing comma there is reported as unreadable, as Claude Code itself does. VS Code, Gemini CLI and Cursor files may hold comments and trailing commas. A byte order mark is accepted everywhere. A file over 32 MiB, a folder, a device or a FIFO in place of a config file is reported and not opened.
+Files are read as the agent reads them. Claude Code settings are strict JSON, so a comment or a trailing comma there is reported as unreadable, as Claude Code itself does. VS Code, Gemini CLI and Cursor files may hold comments and trailing commas. A byte order mark is accepted everywhere, and an empty file sets nothing. A file over 32 MiB, a folder, a device or a FIFO in place of a config file is reported and not opened.
 
 ## What it will not do
 

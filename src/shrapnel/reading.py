@@ -141,6 +141,8 @@ def read_json(path: Path, lenient: bool = False) -> dict | None:
     text = _read_text(path)
     if text is None:
         return None
+    if not text.strip():
+        return {}  # an empty file sets nothing; Claude Code reads an empty settings file as {}
     try:
         try:
             data = json.loads(text)
@@ -192,6 +194,15 @@ def read_toml(path: Path) -> dict | None:
     except ValueError:  # for example a number with more digits than Python will convert
         _unreadable(path, "not valid TOML")
         return None
+
+
+def is_dir(path: Path) -> bool:
+    """path.is_dir(), except that a folder shrapnel may not look into is recorded, not raised."""
+    try:
+        return path.is_dir()
+    except (OSError, ValueError) as e:
+        _unreadable(path, _os_reason(e) if isinstance(e, OSError) else "not a usable path")
+        return False
 
 
 def list_dir(path: Path) -> list[Path]:

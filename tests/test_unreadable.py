@@ -174,7 +174,6 @@ def test_an_agent_whose_only_file_is_broken_is_still_listed(tmp_path):
     ('"just a string"', "not a JSON object"),
     (b'{"a": "\xff\xfe"}', "not valid UTF-8"),
     ('{"a": 1}'.encode("utf-16"), "not valid UTF-8"),
-    ("", "not valid JSON (line 1, column 1)"),
 ])
 def test_json_that_is_refused(tmp_path, content, reason):
     write(tmp_path / ".claude" / "settings.json", content)
@@ -312,3 +311,117 @@ def test_read_helpers_outside_a_scan(tmp_path):
     write(tmp_path / "a.toml", "[")
     assert read_json(tmp_path / "a.json") is None and read_toml(tmp_path / "a.toml") is None
     assert read_json(tmp_path / "missing.json") is None
+
+
+# ---------------------------------------------------------------- found in review
+
+
+@pytest.mark.parametrize("content", [b"", b"  \n\t\n", b"\xef\xbb\xbf", b"\xef\xbb\xbf\n"])
+def test_a_blank_file_sets_nothing_and_is_not_an_error(tmp_path, monkeypatch, capsys, content):
+    home, proj = tmp_path / "home", tmp_path / "proj"
+    (home / ".claude").mkdir(parents=True)
+    for rel in (".claude/settings.local.json", ".mcp.json", ".vscode/mcp.json", ".gemini/settings.json"):
+        write(proj / rel, content)
+    report = scan(home, proj)
+    assert report.unreadable == [] and "SH015" not in rules(report)
+    assert cli(monkeypatch, "scan", str(proj), "--home", str(home), "--fail-on", "low") in (0, 1)
+
+
+def test_every_unreadable_file_has_a_line_in_the_short_output(tmp_path):
+    home, proj = tmp_path / "home", tmp_path / "proj"
+    write(home / ".claude" / "settings.json", {
+        "permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash(curl:*)", "Bash(sh:*)", "Bash(python:*)"]},
+    })
+    write(proj / ".mcp.json", "{")
+    report = scan(home, proj)
+    text = render_text(report)
+    assert "MEDIUM    Could not read ./.mcp.json: not valid JSON (line 1, column 2)" in text.replace("\\", "/").splitlines()
+    assert "... " in text  # the agent has more findings than the three shown, and the file is still listed
+
+
+def test_the_size_limit_is_checked_before_the_file_is_opened(tmp_path, monkeypatch):
+    target = tmp_path / ".claude" / "settings.json"
+    write(target, '{"a": "' + "x" * 2000 + '"}')
+    monkeypatch.setattr(reading, "MAX_BYTES", 1024)
+    real_open = Path.open
+
+    def no_open(self, *args, **kwargs):
+        assert self != target, "a file over the limit must not be opened"
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_open)
+    assert [u.reason for u in scan(tmp_path).unreadable] == ["larger than 0 MiB"]
+
+
+def test_the_size_limit_holds_when_the_size_on_disk_lies(tmp_path, monkeypatch):
+    # /proc files and some network shares report a size of 0. The read itself is capped too.
+    target = tmp_path / ".claude" / "settings.json"
+    write(target, '{"a": "' + "x" * 5000 + '"}')
+    monkeypatch.setattr(reading, "MAX_BYTES", 1024)
+    read_sizes = []
+    real_open = Path.open
+
+    class Capped:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def read(self, n=-1):
+            read_sizes.append(n)
+            return self.f.read(n)
+
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: Capped(real_open(self, *a, **k)) if self == target else real_open(self, *a, **k))
+    monkeypatch.setattr(reading.stat, "S_ISREG", lambda mode: True)
+    real_stat = Path.stat
+
+    class Lying:
+        st_size = 0
+        st_mode = 0o100644
+
+    monkeypatch.setattr(Path, "stat", lambda self, **k: Lying() if self == target else real_stat(self, **k))
+    assert [u.reason for u in scan(tmp_path).unreadable] == ["larger than 0 MiB"]
+    assert read_sizes == [1025]
+
+
+def test_a_reader_that_fails_costs_one_agent_not_the_report(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    write(home / ".claude" / "settings.json", BYPASS)
+    write(home / ".codex" / "config.toml", 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n')
+
+    def broken(ctx):
+        raise TypeError("unhashable type: 'list' zzSECRET")
+
+    import shrapnel.scan as scan_module
+    monkeypatch.setattr(scan_module, "READERS", [broken] + scan_module.READERS[1:])
+    monkeypatch.setitem(scan_module._AGENT_OF, broken, "Claude Code")
+    report = scan(home)
+    assert {a.agent for a in report.agents} == {"Claude Code", "Codex"}
+    assert "SH001" in rules(report)  # Codex is still reported
+    [u] = report.unreadable
+    assert u.agent == "Claude Code" and "TypeError" in u.reason and "zzSECRET" not in json.dumps(report.to_dict())
+    assert cli(monkeypatch, "scan", "--no-project", "--home", str(home)) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs POSIX permissions and a non-root user")
+def test_folders_that_may_not_be_searched_are_reported_not_raised(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    write(home / ".claude" / "settings.json", BYPASS)
+    write(home / ".aws" / "credentials", "[default]\n")
+    write(home / ".codex" / "config.toml", 'model = "x"\n')
+    for folder in (".claude", ".aws"):
+        (home / folder).chmod(0)
+    try:
+        report = scan(home)
+        code = cli(monkeypatch, "scan", "--no-project", "--home", str(home))
+    finally:
+        for folder in (".claude", ".aws"):
+            (home / folder).chmod(0o700)
+    assert code == 2 and "Traceback" not in capsys.readouterr().err
+    assert {u.reason for u in report.unreadable} == {"permission denied"}
+    assert {a.agent for a in report.agents} >= {"Claude Code", "Codex"}

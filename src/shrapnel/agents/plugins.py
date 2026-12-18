@@ -14,7 +14,7 @@ from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Plugin, Severity
 from ..util import read_json
 from .mcp_json import parse_servers
-from ..reading import list_dir
+from ..reading import is_dir, list_dir
 
 AGENT = "Claude Code"
 
@@ -95,7 +95,7 @@ def _load_component(root: Path, value: object, wrapper: str) -> list[dict]:
 def scan(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -> list[McpServer]:
     enabled = _enabled(layers)
     root = _plugins_root(ctx)
-    if not enabled and not root.is_dir():
+    if not enabled and not is_dir(root):
         return []
     paths = _install_paths(root)
     servers: list[McpServer] = []
