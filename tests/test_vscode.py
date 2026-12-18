@@ -39,13 +39,17 @@ def test_user_level_mcp_json_is_read_without_a_project(tmp_path, platform, folde
     assert "SH002" in [f.rule for f in report.findings]
 
 
-def test_appdata_variable_is_followed_on_windows(tmp_path):
-    home, roaming = tmp_path / "home", tmp_path / "roaming"
+def test_the_callers_appdata_is_not_followed_into_another_home(tmp_path):
+    # With --home, %APPDATA% still names the caller's own profile. Following it would list the
+    # caller's servers, with their paths, in a report about another home.
+    home, mine = tmp_path / "home", tmp_path / "mine"
     home.mkdir()
-    write(roaming / "Code" / "User" / "mcp.json", SERVER)
+    write(mine / "Code" / "User" / "mcp.json", SERVER)
     for name in ("APPDATA", "AppData"):
-        assert vscode(home, "win32", env={name: str(roaming)})[1] is not None, name
-    assert vscode(home, "linux", env={"APPDATA": str(roaming)})[1] is None
+        assert vscode(home, "win32", env={name: str(mine)})[1] is None, name
+    write(home / "AppData" / "Roaming" / "Code" / "User" / "mcp.json", SERVER)
+    report, agent = vscode(home, "win32", env={"APPDATA": str(mine)})
+    assert len(agent.config_files) == 1 and [s.name for s in agent.mcp_servers] == ["db"]
 
 
 def test_workspace_and_user_files_together_with_comments(tmp_path):

@@ -85,8 +85,9 @@ def _vscode_user_files(ctx: ScanContext) -> list[Path]:
     macOS and ~/.config/Code/User on Linux, with named profiles under profiles/<id>.
     """
     if ctx.platform.startswith("win"):
-        appdata = next((v for k, v in ctx.environ.items() if k.upper() == "APPDATA" and v), "")
-        base = Path(appdata) if appdata else ctx.home / "AppData" / "Roaming"
+        # Derived from the home folder, not from %APPDATA%: with --home the variable still
+        # points at the caller's own profile. A roaming profile moved elsewhere is not followed.
+        base = ctx.home / "AppData" / "Roaming"
     elif ctx.platform == "darwin":
         base = ctx.home / "Library" / "Application Support"
     else:
