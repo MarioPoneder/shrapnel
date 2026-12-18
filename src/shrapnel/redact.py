@@ -1,25 +1,32 @@
 """Find literal credentials in config values, and keep them out of reports.
 
-Two jobs with different thresholds:
+Three questions are kept apart, because mixing them is how a secret gets printed.
 
-- Redaction (`scrub_text`, `scrub_args`, `scrub_url`) hides anything that may be a secret.
-  Hiding too much costs a little readability, so it errs that way.
-- Detection (`looks_like_inline_secret`, `url_has_credential`, `args_have_credential`,
-  `text_has_credential`) feeds rule SH002. A false alarm there costs trust, so it wants a
-  known token shape, or a secret-sounding name with a value that could be a secret.
+1. Is this a place where a credential belongs? After a secret-named flag, under a
+   secret-named key, in a header value, in a URL's userinfo. Then the whole value is hidden,
+   to the end of the argument, whatever it looks like.
+2. Is the whole value a strict pointer to a secret kept elsewhere, such as ${NAME}, $NAME,
+   %NAME% or op://...? Only then is it shown.
+3. Does it look like a real credential? Only that decides whether SH002 is raised. A
+   placeholder, a short value, a file path or a name that is merely about a secret can stop
+   the finding. It never brings a value back on screen.
 
-Nothing here prints or returns a secret value.
+Nothing here prints or returns a secret value. Every pattern is bounded or anchored, and text
+is walked once, so hostile input costs linear time.
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import fields, is_dataclass
+from enum import Enum
+from functools import lru_cache
 
 REDACTED = "<redacted>"
 
 # Key names that usually hold a credential.
 SECRET_NAME = re.compile(
-    r"(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH|BEARER|COOKIE)",
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH|BEARER|COOKIE)",
     re.IGNORECASE,
 )
 
@@ -39,47 +46,62 @@ def is_secret_env_name(name: str) -> bool:
 
 # ---------------------------------------------------------------- token shapes
 
-# Published prefixes of well-known credentials. Each is distinctive enough to act on alone.
-# Every count is bounded: a search then costs the same for hostile text as for any other.
-# The rest of the token is taken by _redact_shapes().
-_SHAPES = [
-    r"sk-ant-[A-Za-z0-9_-]{16}",  # Anthropic
-    r"[sr]k_(?:live|test)_[A-Za-z0-9]{10}",  # Stripe secret and restricted keys
-    r"whsec_[A-Za-z0-9]{20}",  # Stripe webhook signing secret
-    r"gh[pousr]_[A-Za-z0-9]{20}",  # GitHub
-    r"github_pat_[A-Za-z0-9_]{20}",
-    r"glpat-[A-Za-z0-9_-]{20}",  # GitLab
-    r"xox[abeoprs]-[A-Za-z0-9-]{10}",  # Slack
-    r"xapp-[A-Za-z0-9-]{10}",
-    r"A[KS]IA[0-9A-Z]{16}",  # AWS access key ID, long-lived and temporary
-    r"AIza[0-9A-Za-z_-]{30}",  # Google API key
-    r"ya29\.[A-Za-z0-9_-]{20}",  # Google OAuth access token
-    r"npm_[A-Za-z0-9]{30}",
-    r"pypi-[A-Za-z0-9_-]{30}",
-    r"hf_[A-Za-z0-9]{30}",  # Hugging Face
-    r"SG\.[A-Za-z0-9_-]{16,64}\.[A-Za-z0-9_-]{16}",  # SendGrid
-    r"dop_v1_[a-f0-9]{40}",  # DigitalOcean
-    r"lin_api_[A-Za-z0-9]{20}",  # Linear
-    r"ntn_[A-Za-z0-9]{20}",  # Notion
-    r"figd_[A-Za-z0-9_-]{20}",  # Figma
-    r"sntrys_[A-Za-z0-9_=-]{20}",  # Sentry
-    r"gsk_[A-Za-z0-9]{20}",  # Groq
-    r"xai-[A-Za-z0-9]{20}",
-    r"r8_[A-Za-z0-9]{20}",  # Replicate
-    r"tvly-[A-Za-z0-9-]{20}",  # Tavily
-    r"pplx-[A-Za-z0-9]{20}",  # Perplexity
-    r"sbp_[a-f0-9]{20}",  # Supabase
-    r"eyJ[A-Za-z0-9_-]{10,500}\.eyJ[A-Za-z0-9_-]{10}",  # JWT: header, then a payload that is a JSON object
-    r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----",
+# Published prefixes of well-known credentials: (prefix, characters of the body, least length).
+_PREFIXED = [
+    (r"sk-ant-", "A-Za-z0-9_-", 16),  # Anthropic
+    (r"[sr]k_(?:live|test)_", "A-Za-z0-9", 10),  # Stripe secret and restricted keys
+    (r"whsec_", "A-Za-z0-9", 20),  # Stripe webhook signing secret
+    (r"gh[pousr]_", "A-Za-z0-9", 20),  # GitHub
+    (r"github_pat_", "A-Za-z0-9_", 20),
+    (r"glpat-", "A-Za-z0-9_-", 20),  # GitLab
+    (r"xox[abeoprs]-", "A-Za-z0-9-", 10),  # Slack
+    (r"xapp-", "A-Za-z0-9-", 10),
+    (r"AIza", "0-9A-Za-z_-", 30),  # Google API key
+    (r"ya29\.", "A-Za-z0-9_-", 20),  # Google OAuth access token
+    (r"npm_", "A-Za-z0-9", 30),
+    (r"pypi-", "A-Za-z0-9_-", 30),
+    (r"hf_", "A-Za-z0-9", 30),  # Hugging Face
+    (r"dop_v1_", "a-f0-9", 40),  # DigitalOcean
+    (r"lin_api_", "A-Za-z0-9", 20),  # Linear
+    (r"ntn_", "A-Za-z0-9", 20),  # Notion
+    (r"figd_", "A-Za-z0-9_-", 20),  # Figma
+    (r"sntrys_", "A-Za-z0-9_=-", 20),  # Sentry
+    (r"gsk_", "A-Za-z0-9", 20),  # Groq
+    (r"xai-", "A-Za-z0-9", 20),
+    (r"r8_", "A-Za-z0-9", 20),  # Replicate
+    (r"tvly-", "A-Za-z0-9-", 20),  # Tavily
+    (r"pplx-", "A-Za-z0-9", 20),  # Perplexity
+    (r"sbp_", "a-f0-9", 20),  # Supabase
 ]
-_GENERIC_SK = r"sk-[A-Za-z0-9_-]{16}"  # OpenAI and many others
+_AWS_KEY_ID = r"A[KS]IA[0-9A-Z]{16}"  # long-lived and temporary
+_PEM = r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----"
+_B64URL = "A-Za-z0-9_-"
 
-# Value shapes that are clearly a credential even under an innocent key name.
-SECRET_VALUE = re.compile("^(?:" + "|".join(_SHAPES + [_GENERIC_SK]) + ")")
-# The same shapes anywhere in a longer string. In the middle of text, "sk-" followed by words
-# is often a package or folder name, so there the generic shape must contain a digit.
+# A whole value that is clearly a credential, even under an innocent key name. Anchored at
+# the start, so the open-ended counts cost one pass. This is the pattern `main` had, with
+# more prefixes: substituting it hides the token to its end.
+SECRET_VALUE = re.compile(
+    "^(?:"
+    + "|".join(
+        [rf"{p}[{c}]{{{n},}}" for p, c, n in _PREFIXED]
+        + [rf"sk-[{_B64URL}]{{16,}}", _AWS_KEY_ID, _PEM,
+           rf"SG\.[{_B64URL}]{{16,}}\.[{_B64URL}]{{16,}}",  # SendGrid
+           rf"eyJ[{_B64URL}]{{10,}}\.[{_B64URL}]{{10,}}\.[{_B64URL}]{{10,}}"]  # JWT, and JWE with its five parts
+    )
+    + ")"
+)
+# The same shapes in the middle of a longer string. Here every count is fixed, so a search
+# over hostile text stays linear; _redact_shapes() then takes the rest of the token. In the
+# middle of text "sk-" followed by words is often a package or folder name, so there the
+# generic shape must contain a digit. "eyJ" starts every base64 JSON object, a JWT included.
 _SECRET_INSIDE = re.compile(
-    r"(?<![A-Za-z0-9])(?:" + "|".join(_SHAPES + [r"sk-(?=[A-Za-z_-]{0,200}[0-9])[A-Za-z0-9_-]{16}"]) + ")"
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(
+        [rf"{p}[{c}]{{{n}}}" for p, c, n in _PREFIXED]
+        + [rf"sk-(?=[A-Za-z_-]{{0,200}}[0-9])[{_B64URL}]{{16}}", _AWS_KEY_ID, _PEM,
+           rf"SG\.[{_B64URL}]{{16,64}}\.[{_B64URL}]{{16}}", rf"eyJ[{_B64URL}]{{17}}"]
+    )
+    + ")"
 )
 _TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.=+~%")
 _PEM_END = "PRIVATE KEY-----"
@@ -106,14 +128,44 @@ def _redact_shapes(text: str) -> tuple[str, int]:
     return "".join(out), hits
 
 
-# ---------------------------------------------------------------- references and placeholders
+# ---------------------------------------------------------------- question 2: pointers
+
+# The only values shown in a credential's place: the whole value names where the secret is.
+# $NAME and %NAME% must be upper case, as variables that hold secrets are; "$uperS3cret" and
+# "%pw%" are passwords. ${input:id} is how VS Code asks the user.
+_POINTER = re.compile(
+    r"^(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$\{(?:env|input):[A-Za-z0-9_.-]+\}|\{env:[A-Za-z0-9_.-]+\}"
+    r"|\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%|\$env:[A-Za-z_][A-Za-z0-9_]*|op://\S+)$"
+)
+
+
+def _bare(value: str) -> str:
+    """The value without the quotes around it."""
+    v = value.strip()
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" else v
+
+
+def is_pointer(value: str) -> bool:
+    """True when the whole value points at a secret kept elsewhere."""
+    return bool(_POINTER.match(_bare(value)))
+
+
+def _may_show(value: str) -> bool:
+    """A pointer, or the `*` of a permission rule pattern, which stands for any text."""
+    v = _bare(value).rstrip(")")
+    return is_pointer(value) or bool(v) and set(v) <= {"*"}
+
+
+# ---------------------------------------------------------------- question 3: is it a credential
 
 # A value that points at another variable instead of holding the secret.
 INDIRECT = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$|^\$\{env:[^}]+\}$|^\{env:[^}]+\}$")
+# Wider than a pointer: a shell variable in either case (not mixed, which is what a password
+# looks like), a command substitution, a default such as ${VAR:-x}. None of these is a
+# literal credential, but only a strict pointer is ever shown.
 _WHOLE_REFERENCE = re.compile(
-    r"^(\$[A-Za-z_][A-Za-z0-9_]*|\$env:[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\$\(.*\)|`.*`|op://.+)$"
+    r"^(\$[A-Z_][A-Z0-9_]*|\$[a-z_][a-z0-9_]*|\$env:[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\$\(.*\)|`.*`|op://.+)$"
 )
-# ${VAR}, ${VAR:-default}, ${env:VAR}, ${input:id} (VS Code asks the user), {env:VAR}.
 _EMBEDDED_REFERENCE = re.compile(r"\$\{[^}]{1,200}\}|\{env:[^}]{1,200}\}")
 # Text left in a template for the reader to replace.
 _PLACEHOLDER = re.compile(
@@ -123,32 +175,54 @@ _PLACEHOLDER = re.compile(
 )
 
 
-# Values that are plainly a setting, not a secret, and read better left alone.
-_HARMLESS = re.compile(r"^(<[^<>]*>|none|null|true|false|yes|no|on|off|\d{1,5})$", re.IGNORECASE)
-
-
 def is_reference(value: str) -> bool:
     """True when the value names a variable, a prompt or a secret store, not the secret itself."""
     v = value.strip()
-    return bool(INDIRECT.match(v) or _WHOLE_REFERENCE.match(v) or _EMBEDDED_REFERENCE.search(v))
+    return bool(_POINTER.match(v) or _WHOLE_REFERENCE.match(v) or _EMBEDDED_REFERENCE.search(v))
 
 
 # A secret-sounding key whose last word says the value is about the secret, not the secret.
 _POINTER_WORDS = {
     "FILE", "PATH", "DIR", "URL", "URI", "HOST", "ENDPOINT", "DOMAIN", "METHOD", "TYPE", "MODE", "PROVIDER",
     "SCHEME", "FLOW", "REALM", "ISSUER", "AUDIENCE", "SCOPE", "SCOPES", "ENABLED", "DISABLED", "REQUIRED",
-    "TTL", "EXPIRY", "EXPIRES", "LIMIT", "COUNT", "LENGTH", "SIZE", "NAME", "ID", "USER", "USERNAME",
-    "HEADER", "PREFIX", "PORT", "TIMEOUT", "VERSION", "REGION", "ENV", "VAR", "HELPER", "COMMAND",
+    "TTL", "EXPIRY", "EXPIRES", "LIMIT", "COUNT", "LENGTH", "SIZE", "NAME", "USER", "USERNAME",
+    "HEADER", "PREFIX", "PORT", "TIMEOUT", "VERSION", "REGION", "ENV", "VAR", "HELPER", "COMMAND", "STDIN", "FD",
 }
-_FILE_PATH = re.compile(r"^(~|\.{1,2})?[\\/][A-Za-z0-9._ \\/~-]*$|^[A-Za-z]:[\\/][A-Za-z0-9._ \\/~-]*$")
+# ..._ID is an identifier after these words (OAUTH_CLIENT_ID), and a secret after others (VAULT_SECRET_ID).
+_ID_OWNERS = {"CLIENT", "KEY", "ACCOUNT", "TENANT", "PROJECT", "APP", "USER", "ORG", "SESSION", "REQUEST", "TRACE"}
 _PASSWORD_WORDS = {"PASSWORD", "PASSWD", "PASSPHRASE"}
 # "AUTH" is part of these words without meaning a credential.
 _AUTH_LOOKALIKES = {"AUTHOR", "AUTHORS", "AUTHORED", "AUTHORITY", "AUTHORITIES"}
+# A file path: a known root or a file extension. A base64 secret can start with "/" too
+# (an AWS secret key does, one time in 64), so a leading slash alone is not enough.
+_FILE_PATH = re.compile(
+    r"^(?:~[\\/]|\.{1,2}[\\/]|[A-Za-z]:[\\/]|/(?:run|etc|var|home|Users|opt|usr|tmp|mnt|srv|root|proc|dev|data)/)[^\s]*$"
+    r"|^[\\/]?[A-Za-z0-9._ \\/~-]*\.(?:json|pem|key|txt|ya?ml|toml|p12|pfx|crt|cer|der|pub|conf|cfg|ini|env|xml|db|sqlite|jks|kdbx|properties)$"
+)
+# A relative folder written in lower case, or a host name: `password: config/`, `ghcr.io`.
+_FOLDER_OR_HOST = re.compile(r"^[a-z0-9_.-]+(?:/[a-z0-9_.-]*)+$|^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:/\S*)?$")
+
+
+def _dashes(text: str) -> str:
+    """Typographic dashes read as the ASCII one, so a flag cannot hide behind them."""
+    return "".join("-" if 0x2010 <= ord(ch) <= 0x2015 or ord(ch) == 0x2212 else ch for ch in text) if not text.isascii() else text
 
 
 def _words(key: str) -> list[str]:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)  # apiKeyFile -> api_Key_File
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", _dashes(key))  # apiKeyFile -> api_Key_File
     return [w for w in re.split(r"[^A-Za-z0-9]+", spaced.upper()) if w]
+
+
+def _names_a_secret(words: list[str]) -> bool:
+    return bool(SECRET_NAME.search("_".join(w for w in words if w not in _AUTH_LOOKALIKES)))
+
+
+def _about_the_secret(words: list[str]) -> bool:
+    if not words:
+        return False
+    if words[-1] == "ID":
+        return len(words) > 1 and words[-2] in _ID_OWNERS
+    return words[-1] in _POINTER_WORDS
 
 
 def looks_like_inline_secret(key: str, value: object) -> bool:
@@ -160,12 +234,12 @@ def looks_like_inline_secret(key: str, value: object) -> bool:
         return True
     if is_reference(v) or _PLACEHOLDER.match(v):
         return False
-    if any(_scrub_url(m.group(0), any_userinfo=False, keep_marker=True)[1] for m in _URL.finditer(v)):
+    if "://" in v and _scrub_url(v, text=True)[1]:
         return True  # DATABASE_URL=postgresql://user:password@host/db
     words = _words(key)
-    if not SECRET_NAME.search("_".join(w for w in words if w not in _AUTH_LOOKALIKES)):
+    if not _names_a_secret(words):
         return False
-    if (words and words[-1] in _POINTER_WORDS) or _FILE_PATH.match(v):
+    if _about_the_secret(words) or _FILE_PATH.match(v) or _FOLDER_OR_HOST.match(v):
         return False  # GITHUB_TOKEN_FILE, AUTH_METHOD, GOOGLE_APPLICATION_CREDENTIALS=/path/key.json
     if any(p in w for w in words for p in _PASSWORD_WORDS):  # PGPASSWORD, dbPassword
         return True  # a password is a secret however short it is
@@ -183,14 +257,23 @@ def bearer_in_header(value: object) -> bool:
 
 _SECRET_PARAMS = {"TOKEN", "KEY", "APIKEY", "SECRET", "PASSWORD", "PASSWD", "PWD", "AUTH", "SIG", "SIGNATURE",
                   "JWT", "BEARER", "CREDENTIAL", "CREDENTIALS", "SESSION", "SID"}
-_URL = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>`|]+")
+# Run-together names: authtoken, accesstoken, secretkey. "key" needs a word in front that
+# says whose key it is, or "monkey" would count.
+_PARAM_SUFFIX = re.compile(r"(token|secret|password|passwd|auth|signature|jwt)$"
+                           r"|(?:api|access|secret|private|auth|session|client|app|master|signing|license)key$")
 _OPAQUE_SEGMENT = re.compile(r"^[A-Za-z0-9_.~=:%+-]{20,}$")
+_SCHEME = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://")  # the look-behind keeps the search linear
+_LOGIN_SCHEMES = ("ssh", "git+ssh", "ssh+git", "sftp", "scp", "rsync", "git")
+
+
+def _secret_param(name: str) -> bool:
+    return bool(_SECRET_PARAMS & set(_words(name)) or _PARAM_SUFFIX.search(name.lower()))
 
 
 def _params_have_credential(params: str) -> bool:
     for pair in re.split(r"[&;]", params):
         name, eq, value = pair.partition("=")
-        if eq and value and _SECRET_PARAMS & set(_words(name)) and not is_reference(value) and not _PLACEHOLDER.match(value):
+        if eq and value and _secret_param(name) and not is_reference(value) and not _PLACEHOLDER.match(value):
             return True
     return False
 
@@ -204,153 +287,321 @@ def _opaque(segment: str) -> bool:
     )
 
 
-def _split_url(url: str) -> tuple[str, str, str, str, str, str]:
-    """(scheme://, userinfo, host, path, query, fragment). The password may itself hold an @."""
-    scheme, sep, rest = url.partition("//")
+def _path_segment(segment: str, web: bool) -> str:
+    """One path segment without its secrets: a token, an opaque blob, a ;key=value parameter."""
+    if _SECRET_INSIDE.search(segment) or (web and _opaque(segment)):
+        return REDACTED
+    name, semi, params = segment.partition(";")
+    if not semi:
+        return segment
+    kept = [p.partition("=")[0] + "=" + REDACTED if "=" in p and _secret_param(p.partition("=")[0]) else p
+            for p in params.split(";")]
+    return name + ";" + ";".join(kept)
+
+
+def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
+    """Return the URL without its secrets, and whether it held a definite credential.
+
+    `text` is for a URL met inside a command line: the query and fragment leave a marker, and
+    a login name on an ssh-style URL stays. A config `url` field loses userinfo, query and
+    fragment outright, as it always did.
+    """
+    head, sep, rest = url.partition("//")
+    head += sep
+    scheme = head[:-3].lower()
     cut = min((i for i in (rest.find(c) for c in "/?#") if i >= 0), default=len(rest))
     authority, tail = rest[:cut], rest[cut:]
-    userinfo, _, host = authority.rpartition("@")
-    tail, _, fragment = tail.partition("#")
-    path, _, query = tail.partition("?")
-    return scheme + sep, userinfo, host, path, query, fragment
-
-
-def _scrub_url(url: str, any_userinfo: bool, keep_marker: bool) -> tuple[str, bool]:
-    """Return the URL without its secrets, and whether it held a definite credential."""
-    head, userinfo, host, path, query, fragment = _split_url(url)
+    userinfo, at, host = authority.rpartition("@")
     found = False
-    web = head.lower().startswith(("http", "ws"))
-    if userinfo:
+    if at:
         _, colon, password = userinfo.partition(":")
         literal = not is_reference(password if colon else userinfo)
-        token_like = bool(colon and password) or len(userinfo) >= 16 or bool(_SECRET_INSIDE.search(userinfo))
-        if any_userinfo or (literal and token_like):
-            found = found or literal
-            userinfo = REDACTED
+        if text and not colon and (scheme in _LOGIN_SCHEMES or userinfo == "git"):
+            host = userinfo + "@" + host  # ssh://git@host: a login name, not a secret
+        else:
+            host = REDACTED + "@" + host
+            # In a config `url` field any userinfo counts, as before. In a command line a bare
+            # user name is hidden too, but only a password or a token-length name is reported.
+            found = literal and (not text or bool(colon and password) or len(userinfo) >= 16)
+    else:
+        # A password may hold "/", which ends the authority early. If an "@" follows before the
+        # query, everything up to the last one is hidden. Hiding is cheap; SH002 is not raised.
+        before_query = re.split(r"[?#]", tail, maxsplit=1)[0]
+        if ":" in authority and "@" in before_query:
+            host = REDACTED + "@"
+            tail = tail[tail.rindex("@", 0, len(before_query)) + 1:]
+    tail, _, fragment = tail.partition("#")
+    path, _, query = tail.partition("?")
+    web = scheme.startswith(("http", "ws"))
     if _SECRET_INSIDE.search(path):
         found = True
-    path = "/".join(REDACTED if (web and _opaque(seg)) or _SECRET_INSIDE.search(seg) else seg for seg in path.split("/"))
+    path = "/".join(_path_segment(seg, web) for seg in path.split("/"))
     found = found or _params_have_credential(query) or _params_have_credential(fragment)
     found = found or bool(_SECRET_INSIDE.search(query) or _SECRET_INSIDE.search(fragment))
-    out = head + (userinfo + "@" if userinfo else "") + host + path
-    if keep_marker:  # inside a command line, show that something was there
-        out += ("?" + REDACTED if query else "") + ("#" + REDACTED if "=" in fragment else ("#" + fragment if fragment else ""))
+    out = head + host + path
+    if text:  # inside a command line, show that something was there
+        out += ("?" + REDACTED if query else "") + ("#" + REDACTED if fragment else "")
     return out, found
 
 
 def url_has_credential(url: str) -> bool:
-    return _scrub_url(url, any_userinfo=True, keep_marker=False)[1]
+    return _scrub_url(url, text=False)[1]
 
 
 def scrub_url(url: str) -> str:
     """Drop userinfo, query string and fragment, which often carry tokens, and token-like path segments."""
-    return _scrub_url(url, any_userinfo=True, keep_marker=False)[0]
+    return _scrub_url(url, text=False)[0]
 
 
-# ---------------------------------------------------------------- free text and argument lists
+# ---------------------------------------------------------------- question 1: where a credential belongs
 
-_KEYWORD = re.compile(
-    r"TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH|BEARER|COOKIE",
-    re.IGNORECASE,
-)
-_WORD = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+")
-_VALUE = r"\"[^\"]*\"|'[^']*'|[^\s\"'&;|,)]+"
-# What may follow a secret-sounding word: API_TOKEN=abc, password: abc, "token": "abc",
-# Authorization: Bearer abc
-_AFTER_KEY = re.compile(
-    rf"([\"']?\s*[:=]\s*)((?:(?:Bearer|Basic|Token|Digest|Negotiate)\s+)?)({_VALUE})", re.IGNORECASE
-)
-# and after a flag: --token abc
-_AFTER_FLAG = re.compile(rf"(\s+)()(?!-)({_VALUE})")
+_KEY_RUN = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+")
 _FLAG = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_CURL = re.compile(r"(?<![A-Za-z0-9_-])curl(\.exe)?(?![A-Za-z0-9_-])", re.IGNORECASE)
-# curl -u name:password
-_CURL_USER = re.compile(r"((?<![A-Za-z0-9_-])(?:-u|--user)[=\s]\s*[\"']?[^\s:\"']+:)([^\s\"']+)")
+_SCHEMES = {"BEARER", "BASIC", "TOKEN", "DIGEST", "NEGOTIATE"}
+# The word after one of these flags is not the credential: --password-stdin reads it from
+# standard input, --token-file names a file.
+_NOT_A_VALUE = {"STDIN", "FILE", "FD", "ENV", "NAME"}
+_SHORT_SECRET_FLAGS = {"KEY", "PAT", "PASS", "PWD"}
+_MYSQL = ("mysql", "mysqldump", "mysqladmin", "mariadb")
 
 
-def _unquote(value: str) -> str:
-    return value[1:-1] if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'" else value
+@lru_cache(maxsize=4096)
+def _secret_key(key: str) -> bool:
+    """A key such as API_TOKEN, X-Api-Key or dbPassword: its value is a credential."""
+    words = [w for w in _words(key) if w not in _AUTH_LOOKALIKES]
+    return bool(words) and (_names_a_secret(words) or is_secret_env_name("_".join(words)) or words == ["PWD"])
 
 
-def _redact_assignments(text: str) -> tuple[str, bool]:
-    """Hide the value that follows each secret-sounding word. Every word is looked at once."""
+@lru_cache(maxsize=4096)
+def _secret_flag(word: str) -> bool:
+    """A bare flag whose next argument is a credential: --token, --api-key, --passphrase, --key."""
+    flag = _dashes(word)
+    if not _FLAG.match(flag):
+        return False
+    words = [w for w in _words(flag) if w not in _AUTH_LOOKALIKES]
+    if not words or words[-1] in _NOT_A_VALUE:
+        return False
+    return _secret_key(flag) or words[-1] in _SHORT_SECRET_FLAGS
+
+
+def _program(word: str) -> str:
+    return re.split(r"[\\/]", word.strip("\"'"))[-1].lower().removesuffix(".exe")
+
+
+def _closing_quote(text: str, start: int) -> int:
+    """Index of the quote that closes the one at `start`, or -1."""
+    quote, i, n = text[start], start + 1, len(text)
+    while i < n:
+        if text[i] == "\\" and quote == '"' and i + 1 < n:
+            i += 2
+        elif text[i] == quote:
+            return i
+        else:
+            i += 1
+    return -1
+
+
+def _split(text: str) -> list[str]:
+    """Shell-like words with the white space between them, so "".join() gives the text back.
+
+    A quoted stretch stays inside its word, spaces and all. Even indexes are white space
+    (possibly empty), odd indexes are words.
+    """
+    parts: list[str] = []
+    unclosed: set[str] = set()  # once a quote type has no partner, none later has one either
+    i, n = 0, len(text)
+    while i < n:
+        j = i
+        while j < n and text[j].isspace():
+            j += 1
+        parts.append(text[i:j])
+        i = j
+        while j < n and not text[j].isspace():
+            if text[j] in "\"'" and text[j] not in unclosed:
+                close = _closing_quote(text, j)
+                if close < 0:
+                    unclosed.add(text[j])
+                j = close + 1 if close >= 0 else j + 1
+            else:
+                j += 1
+        if j > i:
+            parts.append(text[i:j])
+        i = j
+    return parts
+
+
+def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
+    """One word that is not in a credential's place by position: look inside it."""
+    if len(word) < 14 and "=" not in word and ":" not in word:
+        return word, False  # too short for a token, and no key in front of a value
+    if SECRET_VALUE.match(word):
+        return REDACTED, True
+    scheme = _SCHEME.search(word) if "://" in word else None
+    for run in _KEY_RUN.finditer(word):
+        if scheme and run.start() >= scheme.start():
+            break  # inside a URL the colons belong to it: auth.example.com:8443
+        end = run.end()
+        if end < len(word) and word[end] in "\"'":
+            end += 1  # "password":"..."
+        if end >= len(word) or word[end] not in "=:" or word.startswith(("::", "://"), end):
+            continue
+        key = run.group(0)
+        if not _secret_key(key):
+            continue
+        value = word[end + 1:]
+        if not value:
+            # "Authorization:" opening a header hides the rest of it. "--token=" hides the next word.
+            state["after"] = "rest" if word[end] == ":" and state["first"] else ("next" if word[end] == "=" else None)
+            state["key"] = key
+            return word, False
+        if _may_show(value) or (_words(key) == ["PWD"] and _FILE_PATH.match(_bare(value))):  # PWD=/srv/app is a folder
+            return word, False
+        return word[:end + 1] + REDACTED, looks_like_inline_secret(key, _bare(value))
+    if scheme:
+        url, found = _scrub_url(word[scheme.start():], text=True)
+        return word[:scheme.start()] + url, found
+    out, hits = _redact_shapes(word)
+    return out, bool(hits)
+
+
+def _scrub_sequence(words: list[str], depth: int) -> tuple[list[str | None], bool]:
+    """Hide credentials in a run of words: arguments, or the words of one command line.
+
+    Returns the words to print (None for one that is dropped) and whether a credential was
+    certain.
+    """
+    out: list[str | None] = []
+    found = False
+    state = {"after": None, "key": "", "first": True, "program": _program(words[0]) if words else ""}
+    login_seen = False
+    i = 0
+    while i < len(words):
+        word = words[i]
+        after, key = state["after"], state["key"]
+        state["after"] = None
+        if after == "rest":
+            # A header: keep a scheme word such as Bearer, hide everything after it.
+            rest = words[i:]
+            if len(rest) > 1 and rest[0].upper() in _SCHEMES:
+                out.append(rest[0])
+                rest = rest[1:]
+            value = " ".join(rest)
+            if len(rest) == 1 and _may_show(value):
+                out.append(value)
+            else:
+                out.append(REDACTED)
+                found = found or (not is_reference(value) and not _PLACEHOLDER.match(value) and len(value) >= 8)
+            out += [None] * (len(rest) - 1)
+            break
+        if after in ("next", "userpass"):
+            if _may_show(word):
+                out.append(word)
+            elif after == "userpass" and ":" in word:
+                out.append(word.split(":", 1)[0] + ":" + REDACTED)  # curl -u name:password
+                found = True
+            else:
+                out.append(REDACTED)
+                found = found or looks_like_inline_secret(key, _bare(word))
+        elif state["program"] in _MYSQL and word.startswith("-p") and not word.startswith("--") and len(word) > 2:
+            out.append("-p" + REDACTED)  # mysql -pPASSWORD, with no space
+            found = True
+        elif _secret_flag(word):
+            out.append(word)
+            state["after"], state["key"] = "next", word
+        elif state["program"] == "curl" and word in ("-u", "--user"):
+            out.append(word)
+            state["after"] = "userpass"
+        elif state["program"] == "sshpass" and word == "-p":
+            out.append(word)
+            state["after"], state["key"] = "next", "password"
+        elif login_seen and word.lower() in ("password", "passwd"):
+            out.append(word)  # netrc: machine H login U password P
+            state["after"], state["key"] = "next", "password"
+        elif depth < 4 and len(word) >= 2 and word[0] in "\"'" and _closing_quote(word, 0) == len(word) - 1:
+            # A quoted stretch is one argument: a header, or a command line handed to a shell.
+            inner, hit = _scrub_argument(word[1:-1], depth + 1)
+            out.append(word[0] + inner + word[0])
+            found = found or hit
+        elif depth < 4 and not _SCHEME.match(word) and len(_split(word)) > 3:
+            # An argument that is itself several words: `sh -c "..."`, "Authorization: Bearer x".
+            inner, hit = _scrub_argument(word, depth + 1)
+            out.append(inner)
+            found = found or hit
+        else:
+            scrubbed, hit = _scrub_word(word, state)
+            out.append(scrubbed)
+            found = found or hit
+        login_seen = login_seen or word.lower() in ("login", "machine")
+        state["first"] = False
+        i += 1
+
+    # echo SECRET | docker login --password-stdin: the secret is what echo prints.
+    for at, word in enumerate(words):
+        if word.lower().endswith("stdin") and _FLAG.match(_dashes(word)) and _names_a_secret(_words(word)) and "|" in words[:at]:
+            pipe = max(k for k in range(at) if words[k] == "|")
+            start = max((k for k in range(pipe) if words[k] in ("echo", "printf")), default=-1)
+            for k in range(start + 1, pipe) if start >= 0 else ():
+                if not words[k].startswith("-") and not _may_show(words[k]) and out[k] is not None:
+                    out[k] = REDACTED
+                    found = found or (not is_reference(_bare(words[k])) and len(_bare(words[k])) >= 8)
+            break  # one login per command line is enough to look at
+    return out, found
+
+
+def _scrub_argument(text: str, depth: int) -> tuple[str, bool]:
+    """One argument made of several words. `API_KEY=value with spaces` is hidden to its end."""
+    key = _KEY_RUN.match(text)
+    if key and text.startswith("=", key.end()) and _secret_key(key.group(0)):
+        value = text[key.end() + 1:]
+        if not value or _may_show(value):
+            return text, False
+        return text[:key.end() + 1] + REDACTED, looks_like_inline_secret(key.group(0), _bare(value))
+    return _scrub_level(text, depth)
+
+
+def _scrub_level(text: str, depth: int = 0) -> tuple[str, bool]:
+    """Hide credentials in free text: a hook command, a whole command line, a header."""
+    parts = _split(text)
+    words, found = _scrub_sequence(parts[1::2], depth)
     out: list[str] = []
-    pos = 0
-    found = False
-    for word in _WORD.finditer(text):
-        if word.start() < pos or not _KEYWORD.search(word.group(0)):
-            continue
-        key = word.group(0)
-        rest = _AFTER_KEY.match(text, word.end()) or (key.startswith("-") and _AFTER_FLAG.match(text, word.end()))
-        if not rest:
-            continue
-        sep, scheme, value = rest.groups()
-        bare = _unquote(value)
-        if is_reference(bare) or _HARMLESS.match(bare):
-            continue
-        found = found or (bool(scheme) and not _PLACEHOLDER.match(bare)) or looks_like_inline_secret(key, bare)
-        out += [text[pos:word.end()], sep, scheme, REDACTED]
-        pos = rest.end()
-    out.append(text[pos:])
+    for space, word in zip(parts[0::2], words):
+        if word is not None:
+            out += [space, word]
+    if len(parts) % 2 and all(w is not None for w in words):
+        out.append(parts[-1])  # trailing white space
     return "".join(out), found
-
-
-def _scrub_text(text: str) -> tuple[str, bool]:
-    """Return the text without anything that may be a secret, and whether one was certain."""
-    found = False
-
-    def url(m: re.Match) -> str:
-        nonlocal found
-        out, hit = _scrub_url(m.group(0), any_userinfo=False, keep_marker=True)
-        found = found or hit
-        return out
-
-    def curl_user(m: re.Match) -> str:
-        nonlocal found
-        if is_reference(m.group(2)):
-            return m.group(0)
-        found = True
-        return m.group(1) + REDACTED
-
-    text = _URL.sub(url, text)
-    text, hit = _redact_assignments(text)
-    found = found or hit
-    if _CURL.search(text):
-        text = _CURL_USER.sub(curl_user, text)
-    text, shapes = _redact_shapes(text)
-    return text, found or bool(shapes)
 
 
 def scrub_text(text: str) -> str:
     """Hide secrets in free text such as a hook command or a whole command line."""
-    return _scrub_text(text)[0]
+    return _scrub_level(text)[0]
 
 
 def text_has_credential(text: str) -> bool:
-    return _scrub_text(text)[1]
+    return _scrub_level(text)[1]
+
+
+_RULE = re.compile(r"^(\s*[A-Za-z_][A-Za-z0-9_]*\s*\()(.*)(\)\s*)$", re.DOTALL)
+
+
+def scrub_rule(rule: str) -> str:
+    """A permission rule such as Bash(curl -H "Authorization: Bearer ..." *) with secrets hidden.
+
+    The command inside the brackets is scrubbed and the brackets are put back, so the rule
+    keeps its shape. A `*` is a pattern, not a value, and stays.
+    """
+    m = _RULE.match(rule)
+    return m.group(1) + scrub_text(m.group(2)) + m.group(3) if m else scrub_text(rule)
+
+
+def rule_has_credential(rule: str) -> bool:
+    m = _RULE.match(rule)
+    return text_has_credential(m.group(2) if m else rule)
 
 
 def _scrub_args(args: list[str]) -> tuple[list[str], bool]:
-    out: list[str] = []
-    found = False
-    previous = ""
-    curl = bool(args and _CURL.search(args[0]))
-    for a in args:
-        flag, previous = previous, a
-        value_of_secret_flag = bool(_FLAG.match(flag) and SECRET_NAME.search(flag)) and not _FLAG.match(a)
-        if value_of_secret_flag and not is_reference(a) and not _HARMLESS.match(a):
-            out.append(REDACTED)
-            found = found or looks_like_inline_secret(flag, a)
-            previous = ""  # the value is used up: it is not a flag for the next argument
-            continue
-        if curl and flag in ("-u", "--user") and ":" in a and not is_reference(a):  # curl -u name:password
-            out.append(a.split(":", 1)[0] + ":" + REDACTED)
-            found = True
-            continue
-        scrubbed, hit = _scrub_text(a)
-        out.append(scrubbed)
-        found = found or hit
-    return out, found
+    words, found = _scrub_sequence(list(args), 0)
+    return [w for w in words if w is not None], found
 
 
 def scrub_args(args: list[str]) -> list[str]:
@@ -364,11 +615,40 @@ def args_have_credential(command: object, args: object) -> bool:
 
 
 def command_parts(command: object, args: object) -> list[str]:
+    """Command and arguments as text. An entry that is not text or a number is not printed."""
+    def text(x: object) -> str:
+        return str(x) if isinstance(x, (str, int, float)) and not isinstance(x, bool) else "<not text>"
+
     parts: list[str] = []
     if isinstance(command, str):
         parts.append(command)
     elif isinstance(command, list):
-        parts.extend(str(x) for x in command)
+        parts.extend(text(x) for x in command)
     if isinstance(args, list):
-        parts.extend(str(x) for x in args)
+        parts.extend(text(x) for x in args)
     return parts
+
+
+# ---------------------------------------------------------------- the last net
+
+
+def hide_token_shapes(node: object) -> object:
+    """Hide known token shapes in every string a report holds, in place.
+
+    A token can sit where no rule expects one: a server name, a hook's event name, a folder
+    name, a setting that should have been a keyword. The shapes are distinctive enough to
+    hide wherever they turn up.
+    """
+    if isinstance(node, Enum):
+        return node
+    if isinstance(node, str):
+        return _redact_shapes(node)[0]
+    if isinstance(node, list):
+        node[:] = [hide_token_shapes(x) for x in node]
+    elif isinstance(node, dict):
+        for k in node:
+            node[k] = hide_token_shapes(node[k])
+    elif is_dataclass(node):
+        for f in fields(node):
+            setattr(node, f.name, hide_token_shapes(getattr(node, f.name)))
+    return node

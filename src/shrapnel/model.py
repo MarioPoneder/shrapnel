@@ -115,3 +115,13 @@ class Report:
         for f in d["findings"]:
             f["severity"] = f["severity"].value if isinstance(f["severity"], Severity) else f["severity"]
         return d
+
+    def __post_init__(self) -> None:
+        # The promise at the top of this file, enforced once for everything a report holds. A
+        # token can sit where no reader looks for one: a server name, a hook's event name, a
+        # setting that should have been a keyword. A sandbox setting can be a whole command line.
+        from .redact import hide_token_shapes, scrub_text
+
+        hide_token_shapes(self)
+        for agent in self.agents:
+            agent.shell_sandbox = scrub_text(agent.shell_sandbox)

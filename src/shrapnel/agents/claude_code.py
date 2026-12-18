@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, Severity
-from ..util import read_json, scrub_text, text_has_credential
+from ..util import read_json, rule_has_credential, scrub_rule, scrub_text, text_has_credential
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
 from . import plugins
 from .mcp_json import parse_servers
@@ -77,23 +77,24 @@ def _get(layers: dict[str, dict], *keys: str, order=("managed", "local", "projec
 
 def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: dict, path: Path) -> None:
     perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
-    # "Yes, and don't ask again" saves the command as typed, so a rule can hold a token:
-    # Bash(curl -H "Authorization: Bearer ..." ...). Rules are stored with secrets hidden.
+    # "Yes, and don't ask again" saves the approved command, or its prefix, as an allow rule,
+    # so a rule can hold a token: Bash(curl -H "Authorization: Bearer ..." ...). Rules are
+    # stored with secrets hidden.
     for kind, rules in (("allow", profile.allow_rules), ("deny", profile.deny_rules), ("ask", profile.ask_rules)):
-        for rule in perms.get(kind, []) or []:
+        for rule in perms.get(kind) if isinstance(perms.get(kind), list) else []:
             if not isinstance(rule, str):
                 continue
-            shown = scrub_text(rule)
+            shown = scrub_rule(rule)
             rules.append(shown)
-            if text_has_credential(rule):
+            if rule_has_credential(rule):
                 ctx.add(
                     "SH002",
                     Severity.HIGH,
                     AGENT,
                     f"Permission rule '{shown[:60]}' has a credential written into it",
-                    "The rule was saved with the command as typed, secret included. Anything that can "
-                    "read this file, including the agent itself, gets the credential. Remove the rule "
-                    "and pass the secret through an environment variable.",
+                    "The rule holds a command with the secret in it. Anything that can read this file, "
+                    "including the agent itself, gets the credential. Remove the rule and pass the "
+                    "secret through an environment variable.",
                     path,
                 )
             if kind == "allow" and (_RISKY_BASH.match(rule.strip()) or rule.strip() in {"WebFetch", "WebFetch(*)"}):
@@ -107,7 +108,7 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
                     path,
                 )
 
-    for d in perms.get("additionalDirectories", []) or []:
+    for d in perms.get("additionalDirectories") if isinstance(perms.get("additionalDirectories"), list) else []:
         if not isinstance(d, str):
             continue
         profile.write_scope.append(d)
