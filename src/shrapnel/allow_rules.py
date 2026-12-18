@@ -120,8 +120,17 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
             words = words[1:]
     if not words:
         return None
-    if "*" in words[0]:
+    if words[0].startswith("*"):
         return "any program"  # the wildcard stands in for the program
+    if "*" in words[0]:
+        # Bash(ls*) matches `ls -la` and `lsof`: every program whose name starts that way, and
+        # every argument. Risky when one of those programs is: Bash(c*) takes in curl.
+        start = _program(words[0].split("*", 1)[0])
+        listed = _RUNS_ANYTHING | (_POWERSHELL if powershell else set())
+        match = next((p for p in sorted(listed) if start and p.startswith(start)), None)
+        if match:
+            return f"matches '{match}', which runs commands or code, or reaches the network"
+        return f"every '{start}' subcommand" if start in _BROAD and words[0].endswith("*") else None
     name = _program(words[0])
     if name in _RUNS_ANYTHING or (powershell and name in _POWERSHELL):
         return f"'{name}' runs commands or code, or reaches the network"

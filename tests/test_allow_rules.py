@@ -22,6 +22,9 @@ RISKY = [
     "Bash(curl *)", "Bash(curl:*)", "Bash(python3 *)", "Bash(python3.12 -c *)", "Bash(node -e *)",
     # "In Bash(* --version), the * stands in for the program, so any program matches."
     "Bash(* --version)", "Bash(*curl*)", "Bash(py* script.py)", "Bash(* *)", "PowerShell(* -WhatIf)",
+    # "Bash(ls*) ... matches lsof too": a `*` inside the first word matches every program that starts that way
+    "Bash(c*)", "Bash(cur*)", "Bash(/usr/bin/pyth*)", "Bash(s*)", "Bash(npm*)", "Bash(git*)", "PowerShell(i*)",
+    "Bash(npm* test)",  # the `*` takes in spaces: `npm exec something test` matches
     # "A deny rule doesn't match the same program by path": an allow rule written with a path does
     "Bash(/usr/bin/curl *)", "Bash(./node_modules/.bin/tsx *)", "Bash(C:\\Python313\\python.exe *)",
     'Bash("C:\\Program Files\\nodejs\\node.exe" *)', "Bash(curl.exe *)",
@@ -56,6 +59,7 @@ SAFE = [
     "Bash(cargo build *)", "Bash(uv run pytest *)", "Bash(timeout 30 npm test)", "Bash(NODE_ENV=test npm test)",
     "Bash(command -v node)", "Bash(pytest *)", "Bash(gh pr view *)", "Bash(pip list)", "Bash(nodemon)",
     "Bash(./scripts/build.sh)", "Bash(node_modules/.bin/eslint *)",
+    "Bash(ls*)", "Bash(./gradlew*)", "Bash(pytest*)", "Bash(ls* -la)",
     "PowerShell(Get-ChildItem *)", "PowerShell(git commit *)", "PowerShell(Get-Content *)",
     "WebFetch(domain:example.com)", "WebFetch(domain:*.example.com)",
     "Read", "Read(./src/**)", "Edit(*)", "mcp__github", "mcp__github__get_*", "Agent(model:opus)",
@@ -107,3 +111,25 @@ def test_findings_for_claude_code_and_gemini(tmp_path):
     }
     gemini = next(a for a in report.agents if a.agent == "Gemini CLI")
     assert gemini.allow_rules == ["run_shell_command(git)", "run_shell_command(npm test)"]
+
+
+def test_a_token_in_a_gemini_entry_is_not_printed(tmp_path):
+    entry = "run_shell_command(API_TOKEN=abcdef0123456789zzLEAK)"
+    write(tmp_path / ".gemini" / "settings.json", {"tools": {"allowed": [entry, "run_shell_command(curl)"]}})
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    assert "LEAK" not in json.dumps(report.to_dict())
+    assert report.agents[0].allow_rules[1] == "run_shell_command(curl)"
+
+
+def test_a_bearer_token_in_a_risky_gemini_entry_is_not_printed(tmp_path):
+    # The header form is hidden by the redaction in fix/secret-redaction. Without that branch
+    # this test is skipped; with both merged it guards the place where the two meet.
+    pytest.importorskip("shrapnel.redact")
+    from shrapnel.report import render_markdown, render_text
+
+    entry = 'run_shell_command(curl -H "Authorization: Bearer gemLEAKtoken1234567" https://x.example)'
+    write(tmp_path / ".gemini" / "settings.json", {"tools": {"allowed": [entry]}})
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    assert [f.rule for f in report.findings].count("SH003") == 1
+    for text in (render_text(report), render_markdown(report), json.dumps(report.to_dict())):
+        assert "gemLEAK" not in text
