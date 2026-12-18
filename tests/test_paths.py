@@ -53,6 +53,10 @@ def test_windows_home_matches_whatever_the_case_or_slash():
     "/c/Users/Zaphod/tools/srv.exe",  # Git Bash
     "/mnt/c/Users/Zaphod/tools/srv.exe",  # WSL
     r"node --import file:///C:/Users/Zaphod/x.mjs 'C:\Users\Zaphod\y.mjs'",
+    r"cl -IC:\Users\Zaphod\include main.c",  # glued to a flag
+    "file:///c%3A/Users/Zaphod/x.mjs",  # the colon URL-encoded
+    "vscode-remote://wsl+ubuntu/mnt/c/Users/Zaphod/proj",
+    "docker run -v/c/Users/Zaphod:/data img",
 ])
 def test_windows_home_inside_free_text(spelling):
     out = PathDisplay(WIN_HOME).text(spelling)
@@ -71,6 +75,26 @@ def test_posix_home_inside_free_text():
     assert show.text("/home/zaphod/bin/hook.sh --dir /home/zaphod") == "~/bin/hook.sh --dir ~"
     assert show.text("file:///home/zaphod/x.mjs") == "file://~/x.mjs"
     assert show.text("Working directories include '/home/zaphod'.") == "Working directories include '~'."
+
+
+def test_posix_home_glued_to_a_one_letter_flag():
+    show = PathDisplay(POSIX_HOME)
+    assert show.text("cc -I/home/zaphod/include -L/home/zaphod/lib x.c") == "cc -I~/include -L~/lib x.c"
+    assert show.text("docker run -v/home/zaphod:/data img") == "docker run -v~:/data img"
+    assert show.text("--dir=/home/zaphod/x") == "--dir=~/x"
+    assert show.text("x-I/home/zaphod") == "x-I/home/zaphod"  # not a flag: part of a longer word
+
+
+def test_a_long_run_of_slashes_does_not_stall_the_search():
+    import time
+    for home in (PureWindowsPath(r"\\fileserver\homes\Zaphod"), WIN_HOME, POSIX_HOME):
+        show = PathDisplay(home)
+        for text in ("\\" * 200_000, "/" * 400_000, "C:" + "\\" * 200_000, "/c" + "/" * 400_000, "-I" * 200_000, "/mnt/c" * 70_000):
+            start = time.perf_counter()
+            show.text(text)
+            assert time.perf_counter() - start < 2, (home, text[:8])
+    unc = PathDisplay(PureWindowsPath(r"\\fileserver\homes\Zaphod"))
+    assert unc.text(r"\\fileserver\homes\Zaphod\x and //FileServer/homes/zaphod/y") == r"~\x and ~/y"
 
 
 def test_a_longer_or_nested_name_is_not_mistaken_for_home():

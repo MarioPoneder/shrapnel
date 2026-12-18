@@ -125,13 +125,21 @@ def read_toml(path: Path) -> dict | None:
 
 
 _PATH_CHAR = r"A-Za-z0-9_"
+# Where a path can start: after something that is not part of a path, or straight after a
+# one-letter flag such as -I or -v.
+_PATH_START = rf"(?:(?<![{_PATH_CHAR}.~-])|(?<=(?<![{_PATH_CHAR}.~/\\-])-[A-Za-z]))"
 
 
 def _home_pattern(home: PurePath) -> re.Pattern | None:
     """A regex that finds `home` inside free text, however the text spells it.
 
     On Windows the same folder can be written with either slash, doubled backslashes, any
-    letter case, as a file:// URL, or in the Git Bash and WSL forms (/c/Users/..., /mnt/c/Users/...).
+    letter case, as a file:// URL (with the colon as %3A), or in the Git Bash and WSL forms
+    (/c/Users/..., /mnt/c/Users/...). A path can also be glued to a one-letter flag, as in
+    -I/home/name/include or -v/home/name:/data.
+
+    Each head can only start a match at one place in a run of slashes, so the search stays
+    linear on a long run.
     """
     parts = home.parts
     if len(parts) < 2:
@@ -140,11 +148,13 @@ def _home_pattern(home: PurePath) -> re.Pattern | None:
     drive = home.drive
     if len(drive) == 2 and drive[1] == ":":
         letter = re.escape(drive[0])
-        head = rf"(?:(?<![A-Za-z0-9]){letter}:|(?<![{_PATH_CHAR}.~-])(?:/mnt|/cygdrive)?/{letter}(?=[\\/]))" + sep
+        # C: with whatever is in front of it (-IC:\Users\...), /mnt/c and /cygdrive/c likewise
+        # (vscode-remote://wsl+ubuntu/mnt/c/...), and a bare /c only at the start of a path.
+        head = rf"(?:{letter}(?::|%3A)|(?:/mnt|/cygdrive)/{letter}(?=[\\/])|{_PATH_START}/{letter}(?=[\\/]))" + sep
     elif drive:  # UNC share
-        head = r"[\\/]{2,}" + sep.join(re.escape(x) for x in re.split(r"[\\/]+", drive.strip("\\/"))) + sep
+        head = r"(?<![\\/])[\\/]{2,}" + sep.join(re.escape(x) for x in re.split(r"[\\/]+", drive.strip("\\/"))) + sep
     else:
-        head = rf"(?<![{_PATH_CHAR}.~-])/"
+        head = rf"{_PATH_START}/"
 
     def part(name: str) -> str:
         encoded = quote(name)
