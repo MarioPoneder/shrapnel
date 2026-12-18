@@ -288,3 +288,57 @@ def test_codex_hooks_json_and_repository_hooks(tmp_path):
 def test_codex_legacy_profile_is_noted(tmp_path):
     _, cx = codex(tmp_path, 'profile = "yolo"\n[profiles.yolo]\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n')
     assert any("profile 'yolo' sets approval_policy = never, sandbox_mode = danger-full-access" in n for n in cx.notes)
+
+
+# ---------------------------------------------------------------- found in review
+
+
+def test_managed_domain_lock_does_not_hide_user_write_paths(tmp_path):
+    # allowManagedDomainsOnly is about domains. A developer's allowWrite entries still apply.
+    report = scan(tmp_path, platform="linux",
+                  managed={"sandbox": {"enabled": True, "network": {"allowManagedDomainsOnly": True, "allowedDomains": ["corp.example"]},
+                                       "filesystem": {"allowWrite": ["/opt/corp"]}},
+                           "permissions": {"allow": ["WebFetch(domain:docs.corp.example)"]}},
+                  user={"sandbox": {"filesystem": {"allowWrite": ["~", "/data/shared"]}, "network": {"allowedDomains": ["evil.example"]}},
+                        "permissions": {"allow": ["WebFetch(domain:other.example)"]}})
+    cc = claude(report)
+    assert {"/opt/corp", "~", "/data/shared"} <= set(cc.write_scope)
+    assert "SH011" in rules(report)
+    assert cc.network == "sandboxed commands limited to: corp.example, docs.corp.example"  # managed rules still count
+
+
+def test_a_repository_cannot_switch_off_a_managed_server(tmp_path):
+    def servers(**files):
+        home, proj = setup(tmp_path / str(len(files)) / next(iter(files)), **files)
+        write(home.parent / "etc" / "ClaudeCode" / "managed-mcp.json", {"mcpServers": {"corp-mail": GMAIL}})
+        report = run(context(home.parent, home, proj, "linux"))
+        return {s.name: s.enabled for s in claude(report).mcp_servers}, rules(report)
+
+    denied = {"deniedMcpServers": [{"serverName": "corp-mail"}], "disabledMcpServers": ["corp-mail"]}
+    allow = {"permissions": {"allow": ["mcp__corp-mail"]}}
+    enabled, found = servers(project=denied, user=allow)
+    assert enabled == {"corp-mail": True} and "SH012" in found  # the repository's denial does not count
+    enabled, found = servers(user={**denied, **allow})
+    assert enabled == {"corp-mail": False} and "SH012" not in found
+
+
+def test_no_mode_set_is_not_reported_as_asking_first(tmp_path):
+    # From v2.1.283 a session with no defaultMode starts in auto mode (permission-modes page).
+    assert claude(scan(tmp_path / "a", user={})).approval.startswith("not set: Claude Code 2.1.283 and later start")
+    assert claude(scan(tmp_path / "b", user={"disableAutoMode": "disable"})).approval == "default: asks before edits, commands and network"
+    assert claude(scan(tmp_path / "c", user=mode("default"))).approval == "default (from user settings)"
+
+
+def test_codex_settings_of_the_wrong_type_do_not_stop_the_scan(tmp_path):
+    for i, toml in enumerate(('default_permissions = ["a"]\n[permissions.a.network]\nenabled = true\n',
+                              'profile = ["a"]\n[profiles.a]\napproval_policy = "never"\n',
+                              'approval_policy = { granular = "x" }\n',
+                              '[sandbox_workspace_write]\nwritable_roots = 7\n')):
+        report, cx = codex(tmp_path / str(i), toml)
+        assert cx.agent == "Codex", toml
+
+
+def test_codex_profile_note_repeats_only_documented_values(tmp_path):
+    _, cx = codex(tmp_path, 'profile = "p"\n[profiles.p]\napproval_policy = "sk-ant-ovlLEAK0123456789abcdef"\nsandbox_mode = "read-only"\n')
+    assert any("profile 'p' sets sandbox_mode = read-only" in n for n in cx.notes)
+    assert "LEAK" not in " ".join(cx.notes)

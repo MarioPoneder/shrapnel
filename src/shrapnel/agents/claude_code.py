@@ -319,7 +319,16 @@ def _approval(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) 
         profile.notes.append(blocked)
         mode = None
 
-    profile.approval = f"{mode} (from {scope} settings)" if mode else "default: asks before edits, commands and network"
+    auto_off = switched_off("disableAutoMode") or switched_off("permissions", "disableAutoMode")
+    if mode:
+        profile.approval = f"{mode} (from {scope} settings)"
+    elif auto_off:
+        profile.approval = "default: asks before edits, commands and network"
+    else:
+        # No file sets a mode. The built-in start mode is version-dependent, and shrapnel runs
+        # nothing, so it cannot ask which version is installed.
+        profile.approval = ("not set: Claude Code 2.1.283 and later start interactive sessions in auto mode, "
+                            "where a classifier approves actions; earlier versions and `claude -p` ask first")
     if blocked:
         profile.approval += f" ({blocked})"
     if mode == "bypassPermissions":
@@ -370,9 +379,11 @@ def _sandbox(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -
         auto_bash, _ = _get(layers, "sandbox", "autoAllowBashIfSandboxed")
         profile.shell_sandbox = "Claude Code sandbox" + (" (sandboxed commands auto-approved)" if auto_bash else "")
         # List settings combine across files. WebFetch(domain:...) allow rules count as allowed domains too.
+        # allowManagedDomainsOnly locks the domain list to managed settings. It says nothing
+        # about write paths: a developer's allowWrite entries still add to the managed ones.
         managed_only = _get(layers, "sandbox", "network", "allowManagedDomainsOnly", order=("managed",))[0] is True
         source = {"managed": layers.get("managed") or {}} if managed_only else layers
-        for target in _union(source, "sandbox", "filesystem", "allowWrite"):
+        for target in _union(layers, "sandbox", "filesystem", "allowWrite"):
             profile.write_scope.append(target)
             if covers_home(ctx, target):
                 ctx.add(
@@ -384,7 +395,8 @@ def _sandbox(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -
                     "commands away from your credentials and other projects.",
                 )
         domains = _union(source, "sandbox", "network", "allowedDomains")
-        fetch = [r.strip()[len("WebFetch(domain:"):-1].strip() for r in ([] if managed_only else profile.allow_rules)
+        fetch = [r.strip()[len("WebFetch(domain:"):-1].strip()
+                 for r in (_union(source, "permissions", "allow") if managed_only else profile.allow_rules)
                  if r.strip().startswith("WebFetch(domain:") and r.strip().endswith(")")]
         domains += [d for d in fetch if d and d not in domains]
         if "*" in fetch:
@@ -454,14 +466,23 @@ def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_pro
             profile.notes.append("managed-mcp.json is present: only the servers it lists are loaded")
     servers = managed_servers + servers
 
-    disabled = set(_union(layers, "disabledMcpServers"))
-    for layer in layers.values():  # deniedMcpServers entries that name a server; a denial in any file applies
-        denied = layer.get("deniedMcpServers")
-        disabled |= {e["serverName"] for e in denied if isinstance(e, dict) and isinstance(e.get("serverName"), str)} \
-            if isinstance(denied, list) else set()
+    def switched_off(scopes: tuple[str, ...]) -> set[str]:
+        """Servers named in disabledMcpServers or deniedMcpServers by the given settings files."""
+        chosen = {scope: layers[scope] for scope in scopes if scope in layers}
+        names = set(_union(chosen, "disabledMcpServers"))
+        for layer in chosen.values():
+            denied = layer.get("deniedMcpServers")
+            names |= {e["serverName"] for e in denied if isinstance(e, dict) and isinstance(e.get("serverName"), str)} \
+                if isinstance(denied, list) else set()
+        return names
+
+    # For a server a user added, a denial in any file applies. A server the organisation
+    # deploys can only be blocked from managed or user settings, not by a repository.
+    by_anyone = switched_off(("managed", "local", "project", "user"))
+    by_owner = switched_off(("managed", "user"))
 
     for s in servers:
-        if s.name in disabled:
+        if s.name in (by_owner if s.scope == "managed" else by_anyone):
             s.enabled = False
         # In rule names, characters such as "." or a space in a server's name become "_".
         prefix = "mcp__" + (f"plugin_{_sanitize(s.plugin)}_{_sanitize(s.name)}" if s.plugin else _sanitize(s.name))

@@ -47,11 +47,13 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
     approval, approval_src = get("approval_policy")
     sandbox, sandbox_src = get("sandbox_mode")
     perms_name, perms_src = get("default_permissions")
+    perms_name = perms_name if isinstance(perms_name, str) else None  # a name; anything else selects nothing
     sww, _ = get("sandbox_workspace_write")
     sww = sww if isinstance(sww, dict) else {}
 
     if isinstance(approval, dict):
-        profile.approval = "granular: " + ", ".join(f"{k}={v}" for k, v in (approval.get("granular") or {}).items())
+        granular = approval.get("granular") if isinstance(approval.get("granular"), dict) else {}
+        profile.approval = "granular: " + ", ".join(f"{k}={v}" for k, v in granular.items())
     else:
         profile.approval = str(approval) if approval else "default (on-request)"
 
@@ -83,7 +85,8 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
             network = named.get("network") if isinstance(named.get("network"), dict) else {}
             net = network.get("enabled") is True
         else:
-            roots = [str(r) for r in sww.get("writable_roots", []) or []] if sandbox != "read-only" else []
+            listed = sww.get("writable_roots") if isinstance(sww.get("writable_roots"), list) else []
+            roots = [str(r) for r in listed] if sandbox != "read-only" else []
             net = sww.get("network_access") if sandbox != "read-only" else False
         profile.write_scope = ["the workspace"] + roots
         for root in roots:
@@ -173,9 +176,14 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
 
     # Before Codex 0.134.0 a top-level `profile` key applied [profiles.<name>] over these settings.
     selected, _ = get("profile")
-    overlay = (get("profiles")[0] or {}).get(selected) if isinstance(get("profiles")[0], dict) else None
-    if isinstance(selected, str) and isinstance(overlay, dict):
-        changed = ", ".join(f"{k} = {overlay[k]}" for k in ("approval_policy", "sandbox_mode") if isinstance(overlay.get(k), str))
+    profiles, _ = get("profiles")
+    overlay = profiles.get(selected) if isinstance(selected, str) and isinstance(profiles, dict) else None
+    if isinstance(overlay, dict):
+        # Only the documented values are repeated; anything else in their place is not echoed.
+        documented = {"approval_policy": ("untrusted", "on-failure", "on-request", "never"),
+                      "sandbox_mode": ("read-only", "workspace-write", "danger-full-access")}
+        changed = ", ".join(f"{k} = {overlay[k]}" for k, values in documented.items()
+                            if isinstance(overlay.get(k), str) and overlay[k] in values)
         if changed:
             profile.notes.append(f"profile '{selected}' sets {changed}; Codex before 0.134.0 applied it, later versions ignore it")
     codex_plugins.scan(ctx, profile, home, layers, never, full)
