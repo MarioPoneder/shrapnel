@@ -73,5 +73,8 @@ def code(text: object, cell: bool = False) -> str:
     fence = "`" * (longest + 1)
     pad = " " if s.startswith("`") or s.endswith("`") else ""
     if cell:
-        s = s.replace("|", "\\|")  # a pipe ends a table cell even inside a code span
+        # A pipe ends a table cell even inside a code span, unless a backslash is in front of
+        # it. If the value already has a backslash there, renderers disagree on whether the
+        # two cancel, so that pipe is spelled out instead of escaped.
+        s = re.sub(r"(\\+)\|", r"\1<U+007C>", s).replace("|", "\\|")
     return f"{fence}{pad}{s}{pad}{fence}"

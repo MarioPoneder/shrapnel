@@ -65,7 +65,13 @@ def hostile(tmp: Path) -> tuple[Path, Path]:
         "<img src=x onerror=alert(1)>": {"command": "a`b", "args": ["``` | <script>alert(1)</script> | `"]},
         "[click here](https://evil.example/) ![](https://evil.example/p.png)": {"url": "https://x.example/`|<b>"},
         "back\\<b>slash\\": {"command": "\\`<i>"},
+        # A literal key in a finding's detail, and a backslash in front of a pipe in a command.
+        "detail": {"command": "x", "env": {"API_KEY<img src=x> [a](https://evil.example)": "abcdef0123456789"}},
     }})
+    escape = "grep 'a\\|b' x \\| <img src=https://evil.example/p.png> [reset your token](https://evil.example/login)"
+    write(proj / ".claude" / "settings.local.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": escape}]}]}})
+    # A config value that ends up in a note under "Configuration read".
+    write(home / ".codex" / "config.toml", '[shell_environment_policy]\ninherit = "<img src=x> [a](https://evil.example) `"\n')
     return home, proj
 
 
@@ -77,7 +83,7 @@ def test_text_output_has_no_control_characters_and_no_forged_lines(tmp_path):
     assert "<U+001B>" in out
     lines = out.splitlines()
     assert "  CRITICAL  Default mode is bypassPermissions" in lines
-    allowed = re.compile(r"^(shrapnel \d|Claude Code  |  (CRITICAL|HIGH|MEDIUM|LOW|INFO) |  \.\.\. \d+ more$"
+    allowed = re.compile(r"^(shrapnel \d|Claude Code  |Codex        |  (CRITICAL|HIGH|MEDIUM|LOW|INFO) |  \.\.\. \d+ more$"
                          r"|(CRITICAL|HIGH|MEDIUM|LOW|INFO) |Run with --verbose|$)")
     for line in lines:
         assert allowed.match(line), line
@@ -148,6 +154,10 @@ def test_code_spans_hold_backticks_and_pipes():
     assert code("``` x") == "```` ``` x ````"  # padded on both sides; Markdown strips one space from each
     assert code("`") == "`` ` ``"
     assert code("a|b", cell=True) == "`a\\|b`"
+    # A backslash in front of a pipe would leave the pipe live for a renderer that pairs
+    # backslashes, so that pipe is spelled out instead.
+    assert code("a\\|b", cell=True) == "`a\\<U+007C>b`"
+    assert code("a\\\\|b|c", cell=True) == "`a\\\\<U+007C>b\\|c`"
     assert code("") == "-" and code("  ") == "-"
     assert code(f"a{LF}b") == "`a<U+000A>b`"
 
