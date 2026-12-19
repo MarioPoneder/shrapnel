@@ -24,6 +24,8 @@ class ScanContext:
     project: Path | None
     environ: dict[str, str]
     platform: str = sys.platform
+    # (path, reason) for each config file that exists but could not be read. Filled by run().
+    unreadable: list[tuple[Path, str]] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     # Other spellings of the home folder, such as its path before symlinks were resolved.
     home_aliases: list[Path] = field(default_factory=list)

@@ -1,4 +1,10 @@
-"""Command line entry point."""
+"""Command line entry point.
+
+Exit status: 0 when the scan finished and nothing reached the --fail-on level. 1 when a finding
+did. 2 when the scan could not be trusted to be complete: a config file could not be read, the
+project or home folder is missing, a report given to `diff` is not a shrapnel report, or
+shrapnel itself failed. 2 wins over 1, so a broken scan is never mistaken for a result.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +16,7 @@ from pathlib import Path
 from . import __version__
 from .context import ScanContext
 from .model import Severity
+from .reading import collect_unreadable, read_json
 from .report import diff, render_markdown, render_text
 from .scan import run
 
@@ -42,13 +49,22 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.command == "diff":
-        old = json.loads(args.old.read_text(encoding="utf-8"))
-        new = json.loads(args.new.read_text(encoding="utf-8"))
-        sys.stdout.write(diff(old, new))
-        return 0
+    try:
+        return _diff(args.old, args.new) if args.command == "diff" else _scan(args)
+    except Exception:  # a bug in shrapnel must not exit 1, which means "findings"
+        import traceback
 
+        traceback.print_exc()
+        return _fail("internal error; the scan did not finish. Please report it with the lines above.")
+
+
+def _scan(args: argparse.Namespace) -> int:
     project = None if args.no_project else Path(args.project)
+    # A mistyped folder would otherwise scan nothing and pass.
+    if project is not None and not project.is_dir():
+        return _fail(f"project folder not found: {project}")
+    if args.home is not None and not args.home.is_dir():
+        return _fail(f"home folder not found: {args.home}")
     ctx = ScanContext.from_env(home=args.home, project=project)
     report = run(ctx)
     if args.format == "json":
@@ -63,10 +79,41 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sys.stdout.write(text)
 
+    if report.unreadable:
+        files = len(report.unreadable)
+        print(f"shrapnel: incomplete scan: {files} config file{'s' if files != 1 else ''} could not be read "
+              "(rule SH015 in the report)", file=sys.stderr)
+        return EXIT_INCOMPLETE
     if args.fail_on:
         threshold = Severity(args.fail_on).rank
         if any(f.severity.rank >= threshold for f in report.findings):
-            return 1
+            return EXIT_FINDINGS
+    return 0
+
+
+EXIT_FINDINGS = 1
+EXIT_INCOMPLETE = 2
+
+
+def _fail(message: str) -> int:
+    print(f"shrapnel: {message}", file=sys.stderr)
+    return EXIT_INCOMPLETE
+
+
+def _diff(old_path: Path, new_path: Path) -> int:
+    reports = []
+    for path in (old_path, new_path):
+        problems: list = []
+        with collect_unreadable(problems):
+            data = read_json(path)
+        if data is None:
+            return _fail(f"cannot read {path}: {problems[0][1] if problems else 'no such file'}")
+        reports.append(data)
+    try:
+        text = diff(*reports)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return _fail("cannot compare: one of the files is not a shrapnel JSON report")
+    sys.stdout.write(text)
     return 0
 
 

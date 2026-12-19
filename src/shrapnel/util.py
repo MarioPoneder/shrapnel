@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 import sys
@@ -109,19 +108,8 @@ def command_line(command: object, args: object) -> str:
     return " ".join(shlex.quote(p) for p in scrub_args(parts))
 
 
-def read_json(path: Path) -> dict | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def read_toml(path: Path) -> dict | None:
-    try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
-        return None
+# Reading config files lives in reading.py. The names stay importable from here.
+from .reading import list_dir, read_json, read_toml  # noqa: E402,F401
 
 
 _PATH_CHAR = r"A-Za-z0-9_"

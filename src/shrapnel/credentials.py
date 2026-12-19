@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .context import ScanContext
 from .model import CredentialFile
-from .util import is_secret_env_name
+from .util import is_secret_env_name, list_dir
 
 # (path relative to home, what it is, marker that must appear in the file or None)
 HOME_FILES: list[tuple[str, str, str | None]] = [
@@ -91,14 +91,12 @@ def find_credential_files(ctx: ScanContext) -> list[CredentialFile]:
             found.append(CredentialFile(ctx.show(p), kind))
         seen.add(p)
 
-    ssh = ctx.home / ".ssh"
-    if ssh.is_dir():
-        for p in sorted(ssh.iterdir()):
-            if p.is_file() and SSH_KEY.match(p.name) and not p.name.endswith(".pub"):
-                found.append(CredentialFile(ctx.show(p), "SSH private key"))
+    for p in list_dir(ctx.home / ".ssh"):
+        if p.is_file() and SSH_KEY.match(p.name) and not p.name.endswith(".pub"):
+            found.append(CredentialFile(ctx.show(p), "SSH private key"))
 
-    if ctx.project and ctx.project.is_dir():
-        for p in sorted(ctx.project.iterdir()):
+    if ctx.project:
+        for p in list_dir(ctx.project):
             if p.is_file() and ENV_FILE.match(p.name) and not ENV_EXAMPLE.search(p.name):
                 found.append(CredentialFile(ctx.show(p), "project .env file"))
     return found

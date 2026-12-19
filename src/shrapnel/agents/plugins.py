@@ -14,6 +14,7 @@ from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Plugin, Severity
 from ..util import read_json
 from .mcp_json import parse_servers
+from ..reading import is_dir, list_dir
 
 AGENT = "Claude Code"
 
@@ -61,11 +62,15 @@ def _find_root(root: Path, plugin_id: str, paths: dict[str, list[Path]]) -> Path
             return p
     name, _, market = plugin_id.partition("@")
     base = root / "cache" / market / name
-    if base.is_dir():
-        versions = sorted((d for d in base.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime)
-        if versions:
-            return versions[-1]
-    return None
+    versions = sorted((d for d in list_dir(base) if d.is_dir()), key=_mtime)
+    return versions[-1] if versions else None
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _load_component(root: Path, value: object, wrapper: str) -> list[dict]:
@@ -73,8 +78,12 @@ def _load_component(root: Path, value: object, wrapper: str) -> list[dict]:
     out: list[dict] = []
     for item in value if isinstance(value, list) else [value]:
         if isinstance(item, str) and item.startswith("./"):
-            target = (root / item).resolve()
-            if root.resolve() in target.parents and target.suffix == ".json":
+            try:
+                target = (root / item).resolve()
+                inside = root.resolve() in target.parents
+            except (OSError, RuntimeError, ValueError):  # a symlink loop, or a name the OS rejects
+                continue
+            if inside and target.suffix == ".json":
                 data = read_json(target)
                 if data:
                     out.append(data.get(wrapper, data) if isinstance(data.get(wrapper), dict) else data)
@@ -86,7 +95,7 @@ def _load_component(root: Path, value: object, wrapper: str) -> list[dict]:
 def scan(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -> list[McpServer]:
     enabled = _enabled(layers)
     root = _plugins_root(ctx)
-    if not enabled and not root.is_dir():
+    if not enabled and not is_dir(root):
         return []
     paths = _install_paths(root)
     servers: list[McpServer] = []
