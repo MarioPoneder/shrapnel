@@ -100,6 +100,15 @@ class CredentialFile:
 
 
 @dataclass
+class UnreadableFile:
+    """A config file that exists but could not be read or parsed."""
+
+    path: str
+    agent: str
+    reason: str  # what went wrong and where; never text from the file
+
+
+@dataclass
 class Report:
     tool_version: str
     generated_at: str
@@ -109,6 +118,8 @@ class Report:
     credential_files: list[CredentialFile] = field(default_factory=list)
     secret_env_names: list[str] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
+    # Not empty means the report is incomplete: what these files allow is unknown.
+    unreadable: list[UnreadableFile] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)

@@ -20,11 +20,23 @@ def _counts(report: Report) -> dict[str, int]:
 
 
 UNPROMPTED_RULES = {"SH001", "SH003", "SH006", "SH012"}
-CROSS_AGENT_RULES = {"SH009", "SH010"}
+# Listed below the agents in the short output, every one of them: credential findings, which
+# belong to no single agent, and unreadable files, which must not hide behind "... 3 more".
+CROSS_AGENT_RULES = {"SH009", "SH010", "SH015"}
+
+
+def _incomplete(report: Report, lead: str) -> str:
+    """Says that the report is incomplete, when it is. Empty otherwise."""
+    n = len(report.unreadable)
+    if not n:
+        return ""
+    return f"{lead}INCOMPLETE: {n} config file{'s' if n != 1 else ''} could not be read"
 
 
 def _agent_tags(report: Report, agent) -> list[str]:
     tags: list[str] = []
+    if any(u.agent == agent.agent for u in report.unreadable):
+        tags.append("config unreadable")
     if any(f.agent == agent.agent and f.rule in UNPROMPTED_RULES for f in report.findings):
         tags.append("acts without asking")
     sandbox = agent.shell_sandbox.lower()
@@ -64,7 +76,7 @@ def render_text(report: Report, top: int = 3) -> str:
     """Short summary: one block per agent with its worst findings."""
     out: list[str] = []
     counts = _counts(report)
-    summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "no findings"
+    summary = (", ".join(f"{n} {s}" for s, n in counts.items() if n) or "no findings") + _incomplete(report, ". ")
     where = f" in {report.project}" if report.project else ""
     out.append(f"shrapnel {report.tool_version}{where}: {summary}")
     out.append("")
@@ -108,6 +120,10 @@ def render_markdown(report: Report) -> str:
     summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n)
     w(f"**{len(report.findings)} findings** across {len(report.agents)} agents: {summary or 'none'}.")
     w("")
+    if report.unreadable:
+        w(f"**{_incomplete(report, '').capitalize()}.** What they allow is not in this report. "
+          "Each is listed under Findings as SH015.")
+        w("")
 
     w("## Blast radius by agent")
     w("")

@@ -23,6 +23,7 @@ from ..context import ScanContext
 from ..model import AgentProfile, Hook, Plugin, Severity
 from ..util import hook_command, read_json
 from .plugins import _load_component
+from ..reading import list_dir
 
 AGENT = "Codex"
 _MANIFESTS = (".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json")
@@ -57,7 +58,8 @@ def _config(layers: list[tuple[str, Path, dict]]) -> tuple[dict[str, dict], bool
 
 def _version_key(name: str) -> tuple:
     parts = re.split(r"[.\-+]", name)
-    return tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts)
+    # isdigit() alone is true for characters int() rejects, such as a superscript two.
+    return tuple((0, int(p), "") if p.isascii() and p.isdigit() else (1, 0, p) for p in parts)
 
 
 def _plugin_root(cache: Path, plugin_id: str) -> Path | None:
@@ -67,7 +69,7 @@ def _plugin_root(cache: Path, plugin_id: str) -> Path | None:
         return None
     if (base / "local").is_dir():
         return base / "local"
-    versions = [d for d in base.iterdir() if d.is_dir()]
+    versions = [d for d in list_dir(base) if d.is_dir()]
     return max(versions, key=lambda d: _version_key(d.name)) if versions else None
 
 
@@ -83,12 +85,11 @@ def _manifest(root: Path) -> tuple[dict, Path]:
 
 
 def _installed(cache: Path) -> list[str]:
-    if not cache.is_dir():
-        return []
     out = []
-    for market in sorted(d for d in cache.iterdir() if d.is_dir()):
-        for plugin in sorted(d for d in market.iterdir() if d.is_dir()):
-            out.append(f"{plugin.name}@{market.name}")
+    for market in list_dir(cache):
+        for plugin in list_dir(market) if market.is_dir() else ():
+            if plugin.is_dir():
+                out.append(f"{plugin.name}@{market.name}")
     return out
 
 

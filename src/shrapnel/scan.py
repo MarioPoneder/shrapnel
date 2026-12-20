@@ -10,9 +10,18 @@ from .agents import claude_code, codex, others
 from .context import ScanContext
 from .credentials import find_credential_files, secret_env_names
 from .capabilities import ASKS, AUTO, HIGH_IMPACT, MONEY, SEND, label
-from .model import AgentProfile, McpServer, Report, Severity
+from .model import AgentProfile, McpServer, Report, Severity, UnreadableFile
+from .reading import collect_unreadable
 
 READERS = [claude_code.scan, codex.scan, others.scan_cursor, others.scan_gemini, others.scan_vscode]
+# Whose config a reader reads, for when it finds a file it cannot use and returns nothing.
+_AGENT_OF = {
+    claude_code.scan: claude_code.AGENT,
+    codex.scan: codex.AGENT,
+    others.scan_cursor: "Cursor",
+    others.scan_gemini: "Gemini CLI",
+    others.scan_vscode: "VS Code (Copilot)",
+}
 
 # Findings that mean the agent can take some action without asking.
 UNPROMPTED_RULES = {"SH001", "SH003", "SH006", "SH012"}
@@ -24,17 +33,38 @@ def acts_unprompted(ctx: ScanContext, agent: str) -> bool:
 
 def run(ctx: ScanContext) -> Report:
     agents: list[AgentProfile] = []
-    for reader in READERS:
-        profile = reader(ctx)
-        if profile is not None:
-            agents.append(profile)
+    unreadable: list[UnreadableFile] = []
+    with collect_unreadable(ctx.unreadable):
+        for reader in READERS:
+            seen = len(ctx.unreadable)
+            try:
+                profile = reader(ctx)
+            except Exception as e:  # one agent's config must not cost the report on the others
+                profile = None
+                ctx.unreadable.append(_failure(e))
+            missed = ctx.unreadable[seen:]
+            name = profile.agent if profile is not None else _AGENT_OF.get(reader, "unknown agent")
+            if profile is None and missed:
+                # Its config is there but unusable. Say so instead of leaving the agent out.
+                profile = AgentProfile(agent=name)
+            if profile is not None:
+                agents.append(profile)
+            for path, reason in missed:
+                unreadable.append(_could_not_read(ctx, profile, name, path, reason))
 
-    for a in agents:
-        for server in a.mcp_servers:
-            if server.enabled:
-                mcp_findings(ctx, a.agent, server)
+        for a in agents:
+            for server in a.mcp_servers:
+                if server.enabled:
+                    mcp_findings(ctx, a.agent, server)
 
-    creds = find_credential_files(ctx)
+        seen = len(ctx.unreadable)
+        try:
+            creds = find_credential_files(ctx)
+        except Exception as e:
+            creds = []
+            ctx.unreadable.append(_failure(e))
+        for path, reason in ctx.unreadable[seen:]:
+            unreadable.append(_could_not_read(ctx, None, "all agents", path, reason))
     env_names = secret_env_names(ctx)
     unprompted = [a.agent for a in agents if acts_unprompted(ctx, a.agent)]
 
@@ -79,7 +109,33 @@ def run(ctx: ScanContext) -> Report:
         credential_files=creds,
         secret_env_names=env_names,
         findings=ctx.findings,
+        unreadable=unreadable,
     )
+
+
+def _failure(e: Exception) -> tuple[object, str]:
+    """What stopped a reader, as an unreadable entry: the file when the error names one."""
+    if isinstance(e, PermissionError) and e.filename:
+        return e.filename, "permission denied"
+    if isinstance(e, OSError) and e.filename:
+        return e.filename, f"could not be opened ({e.strerror or type(e).__name__})"
+    # A setting of a type no reader expected. The message could quote the file, so only the
+    # kind of error is kept.
+    return "", f"a setting could not be interpreted ({type(e).__name__}); the rest of this agent's configuration was not read"
+
+
+def _could_not_read(ctx: ScanContext, profile: AgentProfile | None, agent: str, path, reason: str) -> UnreadableFile:
+    """Record one unusable file as a finding and on the agent's profile."""
+    shown = ctx.show(path) if path else "its configuration"
+    if profile is not None:
+        profile.notes.append(f"could not read {shown}: {reason}")
+    detail = ("shrapnel found this file but could not use it, so whatever it allows is missing from this "
+              "report. The agent may read the file differently. Fix the file or check it by hand, then scan again.")
+    if agent == claude_code.AGENT and "JSON" in reason:
+        detail += (" Claude Code also rejects a settings file that is not strict JSON, comments and trailing "
+                   "commas included, so it is probably not in effect for now.")
+    ctx.add("SH015", Severity.MEDIUM, agent, f"Could not read {shown}: {reason}", detail, path)
+    return UnreadableFile(shown, agent, reason)
 
 
 def _join(items: list[str]) -> str:
