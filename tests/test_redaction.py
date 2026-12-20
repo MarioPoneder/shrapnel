@@ -414,3 +414,25 @@ def test_hostile_input_does_not_stall_the_scrubber():
         url_has_credential(text)
         scrub_args([text, "--token", text])
         assert time.perf_counter() - start < 5, text[:20]
+
+
+# ---------------------------------------------------------------- other places a secret was printed
+
+S = "hunter2Zq9xK7mP4wLEAK"  # a made-up secret with no known prefix
+
+
+def test_only_a_plausible_op_reference_is_shown():
+    assert scrub_args(["srv", "--token", "op://vault/item/field"]) == ["srv", "--token", "op://vault/item/field"]
+    assert scrub_args(["srv", "--token", "op://Private/stripe/api/secret-key"]) == ["srv", "--token", "op://Private/stripe/api/secret-key"]
+    for value in (f"op://vault/item/{S}", f"op://{S}", "op://vault/item", f"op://vault/item/field {S}", "op://a/b/c/d/e"):
+        assert scrub_args(["srv", "--token", value]) == ["srv", "--token", "<redacted>"], value
+        assert scrub_args(["srv", f"API_KEY={value}"]) == ["srv", "API_KEY=<redacted>"], value
+        assert not args_have_credential("srv", ["--token", value.split()[0]])  # hidden, and still no finding
+
+
+def test_a_session_id_in_a_url_path_is_hidden_and_reported():
+    assert scrub_url(f"https://x.example/a;jsessionid={S}") == "https://x.example/a;jsessionid=<redacted>"
+    assert url_has_credential(f"https://x.example/a;jsessionid={S}")
+    assert scrub_args(["srv", f"https://x.example/a;jsessionid={S}"]) == ["srv", "https://x.example/a;jsessionid=<redacted>"]
+    assert scrub_url("https://x.example/a;v=2;lang=en") == "https://x.example/a;v=2;lang=en"
+    assert not url_has_credential("https://x.example/a;v=2;lang=en")

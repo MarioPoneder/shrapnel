@@ -181,8 +181,11 @@ def _readable(value: str) -> bool:
 # in a form that cannot be the secret itself. ${input:id} is how VS Code asks the user.
 _POINTER = re.compile(
     r"^(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$\{(?:env|input):[A-Za-z0-9_.-]+\}|\{env:[A-Za-z0-9_.-]+\}"
-    r"|\$env:[A-Za-z_][A-Za-z0-9_]*|op://\S+)$"
+    r"|\$env:[A-Za-z_][A-Za-z0-9_]*)$"
 )
+# A 1Password reference is op://vault/item/field, with an optional section. Text that merely
+# starts with op:// is not one, and a part that looks random may be the secret itself.
+_OP_REFERENCE = re.compile(r"^op://[^/\s?]+/[^/\s?]+/[^/\s?]+(?:/[^/\s?]+)?(?:\?attribute=[a-z]+)?$")
 # In shell text a shell expands these. They must be upper case, as variables that hold
 # secrets are: "$uperS3cret" and "%pw%" are passwords. In an argument list nothing expands
 # them and "$SECRET1" can be the password, so there they are hidden.
@@ -197,7 +200,8 @@ def _bare(value: str) -> str:
 
 def is_pointer(value: str) -> bool:
     """True when the whole value points at a secret kept elsewhere."""
-    return bool(_POINTER.match(_bare(value)))
+    v = _bare(value)
+    return bool(_POINTER.match(v) or (_OP_REFERENCE.match(v) and _readable(v[5:])))
 
 
 def _may_show(value: str, shell: bool) -> bool:
@@ -312,7 +316,7 @@ def bearer_in_header(value: object) -> bool:
 # ---------------------------------------------------------------- URLs
 
 _SECRET_PARAMS = {"TOKEN", "KEY", "APIKEY", "SECRET", "PASSWORD", "PASSWD", "PWD", "AUTH", "SIG", "SIGNATURE",
-                  "JWT", "BEARER", "CREDENTIAL", "CREDENTIALS", "SESSION", "SID"}
+                  "JWT", "BEARER", "CREDENTIAL", "CREDENTIALS", "SESSION", "SID", "JSESSIONID", "PHPSESSID", "SESSIONID", "SESSID"}
 # Run-together names: authtoken, accesstoken, secretkey. "key" needs a word in front that
 # says whose key it is, or "monkey" would count.
 _PARAM_SUFFIX = re.compile(r"(token|secret|password|passwd|auth|signature|jwt)$"
@@ -348,16 +352,19 @@ def _opaque(segment: str) -> bool:
     )
 
 
-def _path_segment(segment: str, web: bool) -> str:
-    """One path segment without its secrets: a token, an opaque blob, a ;key=value parameter."""
+def _path_segment(segment: str, web: bool) -> tuple[str, bool]:
+    """One path segment without its secrets: a token, an opaque blob, a ;key=value parameter.
+
+    Also says whether a parameter held a definite credential, as in /app;jsessionid=...
+    """
     if _SECRET_INSIDE.search(segment) or (web and _opaque(segment)):
-        return REDACTED
+        return REDACTED, False
     name, semi, params = segment.partition(";")
     if not semi:
-        return segment
+        return segment, False
     kept = [p.partition("=")[0] + "=" + REDACTED if "=" in p and _secret_param(p.partition("=")[0]) else p
             for p in params.split(";")]
-    return name + ";" + ";".join(kept)
+    return name + ";" + ";".join(kept), _params_have_credential(params)
 
 
 def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
@@ -398,7 +405,9 @@ def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
     web = scheme.startswith(("http", "ws")) or not sep
     if _SECRET_INSIDE.search(path):
         found = True
-    path = "/".join(_path_segment(seg, web) for seg in path.split("/"))
+    segments = [_path_segment(seg, web) for seg in path.split("/")]
+    path = "/".join(shown for shown, _ in segments)
+    found = found or any(hit for _, hit in segments)
     found = found or _params_have_credential(query) or _params_have_credential(fragment)
     found = found or bool(_SECRET_INSIDE.search(query) or _SECRET_INSIDE.search(fragment))
     out = head + host + path
