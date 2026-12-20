@@ -41,7 +41,7 @@ Don't panic. Most of what it finds is one settings change away from fixed, and `
 The default output, from the test fixture in `tests/test_scan.py`:
 
 ```text
-shrapnel 0.3.0 in my-project: 2 critical, 5 high, 7 medium, 1 low
+shrapnel 0.3.0 in my-project: 2 critical, 5 high, 7 medium, 2 low
 
 Claude Code  acts without asking · no sandbox · network open · 2 MCP servers (2 auto-approved)
   CRITICAL  Default mode is bypassPermissions
@@ -52,10 +52,11 @@ Claude Code  acts without asking · no sandbox · network open · 2 MCP servers 
 Codex        acts without asking · no sandbox · network open · 1 MCP server (1 auto-approved)
   CRITICAL  approval_policy is never and there is no sandbox
   HIGH      MCP server 'linear' has a credential written into its config
-  MEDIUM    MCP server 'linear' runs all tools without asking
+  MEDIUM    Codex can probably delete data through MCP server 'linear' without asking
 
 Cursor       1 MCP server
   HIGH      MCP server 'db' has a credential written into its config
+  LOW       Cursor can probably delete data and change code or run jobs through MCP server 'db' after asking you
 
 HIGH      3 credential files are readable by an agent that can act without asking
 MEDIUM    1 secret-named environment variable is inherited by agents started from this shell
@@ -76,6 +77,8 @@ shrapnel scan --fail-on high        # exit 1 if anything high or critical turns 
 
 `diff` is for drift. Agent settings change quietly: a new MCP server here, an allow rule there. Keep last week's JSON and compare.
 
+A report written with `-o`, piped or redirected is UTF-8 on every platform, including Windows. Set `PYTHONIOENCODING` if you need another encoding; a character it cannot hold is then written as a backslash escape.
+
 ## In CI
 
 A repository can carry agent settings that apply to everyone who opens it: shared allow rules, hooks, MCP servers. `--fail-on` stops a risky one from merging.
@@ -87,6 +90,14 @@ A repository can carry agent settings that apply to everyone who opens it: share
 - run: pipx install git+https://github.com/mhl42/shrapnel
 - run: shrapnel scan --fail-on high
 ```
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The scan finished and nothing reached the `--fail-on` level |
+| 1 | A finding is at or above the `--fail-on` level |
+| 2 | The scan is incomplete: a config file could not be read (SH015), the project or home folder does not exist, or shrapnel failed. This wins over 1, with or without `--fail-on` |
+
+A config file that cannot be parsed is never read as "nothing to see". The first line of the report says `INCOMPLETE`, the agent is tagged `config unreadable`, and each file is a finding with the reason and position, never its content. Every such file has its own line in the short output. If one agent's configuration cannot be interpreted at all, that agent is reported as unreadable and the others are still scanned.
 
 ## Rules
 
@@ -106,6 +117,7 @@ A repository can carry agent settings that apply to everyone who opens it: share
 | SH012 | An MCP server lets the agent send, move money, delete or change code **without asking**, for example "Claude Code can send email through 'gmail' without asking" |
 | SH013 | The same, but each call asks you first. The prompt is the only check |
 | SH014 | An enabled plugin runs hook commands |
+| SH015 | A config file exists but could not be read or parsed, so the report is incomplete |
 
 Severity rises when an agent can act without asking, because then an injected instruction needs no help from you.
 
@@ -152,9 +164,11 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 | Codex | `$CODEX_HOME/config.toml`, `.codex/config.toml`, `$CODEX_HOME/plugins/cache/` | Approval policy, sandbox mode or permission profile, writable roots, network, hooks, MCP servers and tool approval modes, and plugins with the MCP servers and hooks they add, including per-plugin server settings |
 | Cursor | `~/.cursor/mcp.json`, `.cursor/mcp.json`, `~/.cursor/cli-config.json` | MCP servers and Cursor CLI allow rules. Editor auto-run settings are not read yet |
 | Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | MCP servers, `trust`, auto-accept and sandbox flags |
-| VS Code | `.vscode/mcp.json` | MCP servers only |
+| VS Code | `.vscode/mcp.json`, and the user-level `mcp.json` of each profile (`AppData\Roaming\Code\User` under the home folder on Windows, `~/Library/Application Support/Code/User` on macOS, `~/.config/Code/User` on Linux, also for VS Code Insiders) | MCP servers only |
 
 Config formats follow each vendor's documentation as of December 2026. Agents change their formats often. If shrapnel misreads your setup, please open an issue.
+
+Files are read as the agent reads them. Claude Code settings are strict JSON, so a comment or a trailing comma there is reported as unreadable, as Claude Code itself does. VS Code, Gemini CLI and Cursor files may hold comments and trailing commas. A byte order mark is accepted everywhere, and an empty file sets nothing. A file over 32 MiB, a folder, a device or a FIFO in place of a config file is reported and not opened.
 
 ## What it will not do
 

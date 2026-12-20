@@ -17,6 +17,8 @@ class ScanContext:
     project: Path | None
     environ: dict[str, str]
     platform: str = sys.platform
+    # (path, reason) for each config file that exists but could not be read. Filled by run().
+    unreadable: list[tuple[Path, str]] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
 
     def __post_init__(self) -> None:

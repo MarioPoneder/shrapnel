@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shlex
 import tomllib
 from pathlib import Path
@@ -45,19 +44,8 @@ def hook_command(command: object) -> tuple[str, bool]:
     return scrub_text(str(command)), text_has_credential(str(command))
 
 
-def read_json(path: Path) -> dict | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def read_toml(path: Path) -> dict | None:
-    try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
-        return None
+# Reading config files lives in reading.py. The names stay importable from here.
+from .reading import list_dir, read_json, read_toml  # noqa: E402,F401
 
 
 class PathDisplay:
