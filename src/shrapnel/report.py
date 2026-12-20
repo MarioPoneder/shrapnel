@@ -242,7 +242,20 @@ def diff(old: dict, new: dict) -> str:
         return f"{f.get('rule')}|{f.get('agent')}|{f.get('title')}|{f.get('source', '')}"
 
     def skey(s: dict) -> str:
+        return f"{s.get('agent')}|{s.get('name')}|{s.get('scope')}|{s.get('source')}"
+
+    def triple(s: dict) -> str:
         return f"{s.get('agent')}|{s.get('name')}|{s.get('scope')}"
+
+    def keyed(servers: list[dict]) -> dict[str, dict]:
+        """Servers by key. Two with the same key are told apart by their order, so none hides another."""
+        out: dict[str, dict] = {}
+        for s in servers:
+            key, n = skey(s), 2
+            while key in out:
+                key, n = f"{skey(s)}|{n}", n + 1
+            out[key] = s
+        return out
 
     def rank(f: dict) -> int:
         try:
@@ -251,12 +264,18 @@ def diff(old: dict, new: dict) -> str:
             return -1
 
     def server(s: dict) -> str:
-        return f"{prose(s.get('agent'))} / {prose(s.get('name'))} ({prose(s.get('scope'))})"
+        # The file is named only when the report holds two servers that otherwise look the same.
+        where = f", {code(s.get('source'))}" if s.get("source") and triple(s) in twins else ""
+        return f"{prose(s.get('agent'))} / {prose(s.get('name'))} ({prose(s.get('scope'))}{where})"
 
     old_f = {fkey(f): f for f in dicts(old.get("findings"))}
     new_f = {fkey(f): f for f in dicts(new.get("findings"))}
-    old_s = {skey(s): s for a in dicts(old.get("agents")) for s in dicts(a.get("mcp_servers"))}
-    new_s = {skey(s): s for a in dicts(new.get("agents")) for s in dicts(a.get("mcp_servers"))}
+    old_s = keyed([s for a in dicts(old.get("agents")) for s in dicts(a.get("mcp_servers"))])
+    new_s = keyed([s for a in dicts(new.get("agents")) for s in dicts(a.get("mcp_servers"))])
+    twins: set[str] = set()
+    for servers in (old_s, new_s):
+        seen = [triple(s) for s in servers.values()]
+        twins |= {t for t in seen if seen.count(t) > 1}
 
     out, w = _lines()
     w(f"# Blast radius changes: {prose(old.get('generated_at'))} to {prose(new.get('generated_at'))}")
@@ -299,6 +318,15 @@ def diff(old: dict, new: dict) -> str:
                 what.append(on if after.get(field) else off)
         if strings(before.get("inline_secret_keys")) != strings(after.get("inline_secret_keys")):
             what.append("literal credentials changed")
+        # The names of the variables a server is started with. NODE_OPTIONS or LD_PRELOAD
+        # added here makes the same command line run other code.
+        env_before, env_after = strings(before.get("env_keys")), strings(after.get("env_keys"))
+        gained = [k for k in env_after if k not in env_before]
+        lost = [k for k in env_before if k not in env_after]
+        if gained:
+            what.append("environment gained " + ", ".join(code(k) for k in gained))
+        if lost:
+            what.append("environment lost " + ", ".join(code(k) for k in lost))
         if what:
             changed.append(f"- changed: {server(after)}: {'; '.join(what)}")
     w(f"## MCP servers changed ({len(changed)})")
@@ -318,6 +346,61 @@ def diff(old: dict, new: dict) -> str:
     w(f"## Allow rules added or removed ({len(rule_lines)})")
     w("")
     for line in rule_lines:
+        w(line)
+    w("")
+
+    # A deny or ask rule that goes away widens what the agent does without asking, and no
+    # finding says so.
+    old_agents = {str(a.get("agent")): a for a in dicts(old.get("agents"))}
+    new_agents = {str(a.get("agent")): a for a in dicts(new.get("agents"))}
+    names = sorted(old_agents.keys() | new_agents.keys())
+    guard_lines = []
+    for agent in names:
+        for field, label in (("deny_rules", "deny"), ("ask_rules", "ask")):
+            before = strings(old_agents.get(agent, {}).get(field))
+            after = strings(new_agents.get(agent, {}).get(field))
+            guard_lines += [f"- removed {label} rule: {prose(agent)} {code(r)}" for r in before if r not in after]
+            guard_lines += [f"- added {label} rule: {prose(agent)} {code(r)}" for r in after if r not in before]
+    w(f"## Deny and ask rules added or removed ({len(guard_lines)})")
+    w("")
+    for line in guard_lines:
+        w(line)
+    w("")
+
+    def hooks(agent: dict) -> dict[str, dict]:
+        return {f"{h.get('event')}|{h.get('command')}|{h.get('source')}": h for h in dicts(agent.get("hooks"))}
+
+    def hook(agent: str, h: dict) -> str:
+        where = f" ({code(h.get('source'))})" if h.get("source") else ""
+        return f"{prose(agent)} on {prose(h.get('event'))}: {code(h.get('command'))}{where}"
+
+    hook_lines = []
+    for agent in names:
+        before, after = hooks(old_agents.get(agent, {})), hooks(new_agents.get(agent, {}))
+        hook_lines += [f"- added: {hook(agent, h)}" for k, h in after.items() if k not in before]
+        hook_lines += [f"- removed: {hook(agent, h)}" for k, h in before.items() if k not in after]
+    w(f"## Hooks added or removed ({len(hook_lines)})")
+    w("")
+    for line in hook_lines:
+        w(line)
+    w("")
+
+    # How the agent asks, what confines its shell, where it can write and what it can reach.
+    setting_lines = []
+    for agent in names:
+        if agent not in old_agents or agent not in new_agents:
+            setting_lines.append(f"- {prose(agent)}: {'no longer in the report' if agent in old_agents else 'new in the report'}")
+            continue
+        before, after = old_agents[agent], new_agents[agent]
+        for field, label in (("approval", "approval"), ("shell_sandbox", "shell sandbox"), ("network", "network")):
+            if before.get(field) != after.get(field):
+                setting_lines.append(f"- {prose(agent)} {label}: {code(after.get(field))}, was {code(before.get(field))}")
+        was, now = strings(before.get("write_scope")), strings(after.get("write_scope"))
+        setting_lines += [f"- {prose(agent)} write scope gained {code(x)}" for x in now if x not in was]
+        setting_lines += [f"- {prose(agent)} write scope lost {code(x)}" for x in was if x not in now]
+    w(f"## Agent settings changed ({len(setting_lines)})")
+    w("")
+    for line in setting_lines:
         w(line)
     w("")
     return "\n".join(out)
