@@ -179,3 +179,16 @@ def test_diff_output_is_filtered_too(tmp_path):
     for line in text.splitlines():
         assert not line.startswith("#") or re.match(r"^(# Blast radius changes: |## (New findings|Resolved findings|MCP servers added) )", line), line
         assert not re.search(r"[<\[`]", outside_code_spans(line)), line
+
+
+def test_a_long_run_of_backslashes_in_a_table_cell_is_linear():
+    """Wall time, with a wide margin: the quadratic pattern took over a minute on this input."""
+    import time
+    from shrapnel.safe import code
+    for value in ("\\" * 200_000, "\\" * 200_000 + "|", ("\\" * 50 + "x") * 4_000, "|" * 200_000, "`" * 200_000):
+        start = time.perf_counter()
+        out = code(value, cell=True)
+        assert time.perf_counter() - start < 20, value[:4]
+        assert "|" not in out.replace("\\|", "").replace("<U+007C>", "")
+    assert code("a\\\\\\|b", cell=True) == "`a\\\\\\<U+007C>b`"
+    assert code("a|b\\|c", cell=True) == "`a\\|b\\<U+007C>c`"

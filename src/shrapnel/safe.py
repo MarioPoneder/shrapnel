@@ -76,5 +76,7 @@ def code(text: object, cell: bool = False) -> str:
         # A pipe ends a table cell even inside a code span, unless a backslash is in front of
         # it. If the value already has a backslash there, renderers disagree on whether the
         # two cancel, so that pipe is spelled out instead of escaped.
-        s = re.sub(r"(\\+)\|", r"\1<U+007C>", s).replace("|", "\\|")
+        # Only the backslash next to the pipe is matched: a pattern that takes the whole run
+        # of backslashes is retried from each of them, which is quadratic on a long run.
+        s = re.sub(r"\\\|", r"\\<U+007C>", s).replace("|", "\\|")
     return f"{fence}{pad}{s}{pad}{fence}"
