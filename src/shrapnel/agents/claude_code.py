@@ -27,8 +27,18 @@ _RISKY_BASH = re.compile(
 
 
 def _settings_files(ctx: ScanContext) -> list[tuple[str, Path]]:
-    files = [(f"managed", d / "managed-settings.json") for d in ctx.managed_dirs()]
-    user = ctx.home / ".claude" / "settings.json"
+    files: list[tuple[str, Path]] = []
+    for d in ctx.managed_dirs():
+        # managed-settings.json first, then each drop-in in alphabetical order. Hidden files
+        # and files that do not end in .json are ignored.
+        files.append(("managed", d / "managed-settings.json"))
+        try:
+            drop_ins = sorted(p for p in (d / "managed-settings.d").iterdir()
+                              if p.suffix == ".json" and not p.name.startswith("."))
+        except OSError:
+            drop_ins = []
+        files += [("managed", p) for p in drop_ins]
+    user = ctx.claude_dir() / "settings.json"
     files.append(("user", user))
     if ctx.project:
         shared = ctx.project / ".claude" / "settings.json"
@@ -44,11 +54,21 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
     for scope, path in _settings_files(ctx):
         data = read_json(path)
         if data is not None:
-            layers[scope] = data
+            layers[scope] = _merge(layers[scope], data) if scope in layers else data
             profile.config_files.append(ctx.show(path))
             _collect_rules(ctx, profile, scope, data, path)
 
-    global_cfg_path = ctx.home / ".claude.json"
+    # Server-managed settings outrank the files above. Claude Code keeps the last copy it
+    # fetched here, and by default uses the highest-ranked source that sets anything.
+    remote_path = ctx.claude_dir() / "remote-settings.json"
+    remote = read_json(remote_path)
+    if remote:
+        layers["managed"] = remote
+        profile.config_files.append(ctx.show(remote_path))
+        profile.notes.append("server-managed settings read from the local cache; they replace managed-settings files")
+        _collect_rules(ctx, profile, "managed", remote, remote_path)
+
+    global_cfg_path = ctx.claude_json()
     global_cfg = read_json(global_cfg_path)
     if global_cfg is not None:
         profile.config_files.append(ctx.show(global_cfg_path))
@@ -58,13 +78,49 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
     if mcp_project is not None:
         profile.config_files.append(ctx.show(mcp_project_path))
 
-    if not profile.config_files and not (ctx.home / ".claude").is_dir():
+    if not profile.config_files and not ctx.claude_dir().is_dir():
         return None
 
     _approval(ctx, profile, layers)
     _sandbox(ctx, profile, layers)
     _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_project_path)
     return profile
+
+
+def _merge(base: dict, extra: dict) -> dict:
+    """Combine two managed settings files the way Claude Code does.
+
+    A single value in the later file replaces the earlier one. Lists combine, without
+    duplicates. Nested blocks merge key by key.
+    """
+    out = dict(base)
+    for key, value in extra.items():
+        old = out.get(key)
+        if isinstance(old, dict) and isinstance(value, dict):
+            out[key] = _merge(old, value)
+        elif isinstance(old, list) and isinstance(value, list):
+            out[key] = old + [v for v in value if v not in old]
+        else:
+            out[key] = value
+    return out
+
+
+def _project_entry(projects: object, project: Path) -> dict:
+    """This project's entry in ~/.claude.json.
+
+    Claude Code keys the entry by the project's path. On Windows it writes the path with
+    forward slashes and with the drive letter in either case, so the keys are compared in a
+    common form instead of looked up as written.
+    """
+    def common(path: str) -> str:
+        path = path.replace("\\", "/").rstrip("/")
+        return path.lower() if re.match(r"^[A-Za-z]:", path) else path
+
+    want = common(str(project))
+    for key, entry in projects.items() if isinstance(projects, dict) else ():
+        if isinstance(key, str) and isinstance(entry, dict) and common(key) == want:
+            return entry
+    return {}
 
 
 def _get(layers: dict[str, dict], *keys: str, order=("managed", "local", "project", "user")):
@@ -232,11 +288,9 @@ def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_pro
     servers = []
     if global_cfg:
         servers += parse_servers(ctx, AGENT, global_cfg.get("mcpServers"), "user", global_cfg_path)
-        projects = global_cfg.get("projects") if isinstance(global_cfg.get("projects"), dict) else {}
         if ctx.project:
-            entry = projects.get(str(ctx.project)) or {}
-            if isinstance(entry, dict):
-                servers += parse_servers(ctx, AGENT, entry.get("mcpServers"), "local", global_cfg_path)
+            entry = _project_entry(global_cfg.get("projects"), ctx.project)
+            servers += parse_servers(ctx, AGENT, entry.get("mcpServers"), "local", global_cfg_path)
     if mcp_project:
         approved, _ = _get(layers, "enabledMcpjsonServers")
         all_on, _ = _get(layers, "enableAllProjectMcpServers")
