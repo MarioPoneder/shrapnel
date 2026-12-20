@@ -582,9 +582,14 @@ def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_pro
         if data is not None:
             profile.config_files.append(ctx.show(path))
             managed_servers += parse_servers(ctx, AGENT, data.get("mcpServers"), "managed", path)
-            for s in servers:
-                s.enabled = False
-            profile.notes.append("managed-mcp.json is present: only the servers it lists are loaded")
+            if isinstance(data.get("mcpServers"), dict):
+                for s in servers:
+                    s.enabled = False
+                profile.notes.append("managed-mcp.json is present: only the servers it lists are loaded")
+            else:
+                # The documented way to switch every other server off is an empty server map.
+                # A file without a map is not that, so the other servers are still reported.
+                profile.notes.append("managed-mcp.json has no mcpServers map: other servers are reported as loaded")
     servers = managed_servers + servers
 
     def switched_off(scopes: tuple[str, ...]) -> set[str]:

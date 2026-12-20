@@ -429,3 +429,12 @@ def test_a_credential_in_a_hook_that_is_not_a_command(tmp_path):
     ]}]}})
     assert rules(report).count("SH002") == 2
     assert "Zz9Zz9" not in json.dumps(report.to_dict())
+
+
+def test_a_managed_mcp_file_without_a_server_map_switches_nothing_off(tmp_path):
+    allow = {"permissions": {"allow": ["mcp__mine"]}}
+    for i, (content, loaded) in enumerate((({}, True), ({"mcpServers": "none"}, True), ({"mcpServers": {}}, False))):
+        home, proj = setup(tmp_path / str(i), servers={"mine": GMAIL}, user=allow)
+        write(tmp_path / str(i) / "etc" / "ClaudeCode" / "managed-mcp.json", content)
+        report = run(context(tmp_path / str(i), home, proj, "linux"))
+        assert claude(report).mcp_servers[0].enabled is loaded and ("SH012" in rules(report)) is loaded, content
