@@ -71,7 +71,7 @@ shrapnel scan                       # short summary: each agent and its top risk
 shrapnel scan --verbose             # full Markdown report with details and fixes
 shrapnel scan --no-project          # user-level config only
 shrapnel scan --format json -o today.json
-shrapnel diff last-week.json today.json   # what changed since the last scan
+shrapnel diff last-week.json today.json   # findings, MCP servers, rules, hooks and modes that changed
 shrapnel scan --fail-on high        # exit 1 if anything high or critical turns up
 ```
 
@@ -118,8 +118,25 @@ A config file that cannot be parsed is never read as "nothing to see". The first
 | SH013 | The same, but each call asks you first. The prompt is the only check |
 | SH014 | An enabled plugin runs hook commands |
 | SH015 | A config file exists but could not be read or parsed, so the report is incomplete |
+| SH016 | A note, not a risk: an environment variable such as `CLAUDE_CONFIG_DIR` moves an agent's files, so the folder it names and the default folder were both scanned |
 
 Severity rises when an agent can act without asking, because then an injected instruction needs no help from you.
+
+### What SH003 looks for
+
+SH003 reads an allow rule the way Claude Code [matches it](https://code.claude.com/docs/en/permissions):
+
+- `Bash`, `Bash(*)`, `PowerShell` and `PowerShell(*)` approve every command.
+- A `*` in the program's place approves any program: `Bash(* --version)` also matches `bash -c '...' --version`.
+- A `*` inside the first word matches every program that starts that way. `Bash(c*)` takes in `curl` and is flagged. `Bash(ls*)` matches `ls` and `lsof` and is not.
+- A shell, an interpreter, a runner or a network tool approves whatever follows it: `Bash(sh -c *)`, `Bash(python *)`, `Bash(npx *)`, `Bash(docker exec *)`, `Bash(curl *)`, `PowerShell(Invoke-Expression *)`, `Bash(pwsh -Command *)`, `Bash(cmd /c *)`. The program is recognised by path (`/usr/bin/curl`), with `.exe`, and behind what Claude Code strips before matching: `VAR=value`, `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin`.
+- A broad tool is flagged when the `*` follows it directly or follows a subcommand that runs things: `Bash(git *)`, `Bash(npm *)`, `Bash(make *)`, `Bash(uv run *)`, `Bash(npm install *)`, `Bash(gh api *)`. `Bash(git commit *)` and `Bash(npm run *)` are not.
+- A `*` in a folder approves every program there: `Bash(./*)`, `Bash(/usr/bin/*)`.
+- A rule with no `*` matches one command and cannot be steered, so an exact rule for a program added to the list with this reading is not flagged: `Bash(source .venv/bin/activate)`, `Bash(tmux ls)`, `Bash(java -version)`. Exact rules for the programs flagged by earlier versions, such as `Bash(python script.py)`, still are. `git -C`, which only changes folder, is not `git -c`.
+- `WebFetch` and `WebFetch(domain:*)` approve every URL.
+- Gemini CLI `tools.allowed` entries are read the same way: `run_shell_command` approves every command, and `run_shell_command(git)` is a prefix, like `Bash(git *)`.
+
+The list of programs is in `src/shrapnel/allow_rules.py`. It cannot be complete: many programs can be made to run another one. A rule for a program that is not on the list is not flagged.
 
 ## What MCP servers can do
 
@@ -156,7 +173,19 @@ disabled_tools = ["send_email", "create_filter*"]
 
 Tool names change, and the catalogue is small. Pull requests that add a server should link the page the tool names come from.
 
+## Which value wins
+
+Several files can set the same key. shrapnel reports the value the agent uses. Where that cannot be told from the files, it reports the more dangerous reading.
+
+- **A project's files never lower what your own files raise.** What a repository's `.claude` or `.codex` folder says holds in that repository only, and only once it is trusted; your user settings are the same everywhere else. So each agent is read twice, with and without the project's files, and the findings of both are reported. The agent's summary line comes from the reading with the worse findings, and a note says so.
+
+- **Claude Code.** Managed settings win, then local, project and user. Lists combine across files: allow, ask and deny rules, sandbox domains and paths, approved servers. When no file sets `defaultMode`, the report says so: Claude Code 2.1.283 and later then start interactive sessions in auto mode, earlier versions ask first, and shrapnel cannot see which is installed. `defaultMode` set to `auto` or `bypassPermissions` is ignored in project and local files, and `disableBypassPermissionsMode` or `disableAutoMode` in managed settings cancels the mode it names. The same lock in a user, project or local file works too, but the agent can edit those files, so the mode is still reported and the lock is noted. `allowManagedPermissionRulesOnly` and `allowManagedHooksOnly` drop the rules and hooks of every other file, a managed `disableAllHooks` drops hooks (set anywhere else it is noted and the hooks stay listed), a credential in a dropped rule or hook is still reported, and `managed-mcp.json` replaces every other server. `allowManagedDomainsOnly` locks the sandbox domain list to managed settings; write paths from other files still apply. A repository cannot switch off a server the organisation deploys. Deny beats ask, ask beats allow, and a deny or ask rule may be a glob such as `mcp__*`. A rejected project server (`disabledMcpjsonServers`) stays off whatever approves it.
+- **Claude Code on native Windows** cannot sandbox commands, so `sandbox.enabled` there is reported as no sandbox.
+- **Codex.** The project file wins over the user file. Codex documents that `sandbox_mode` wins over `default_permissions` when both are set; if only one of them is `danger-full-access`, shrapnel reports no sandbox all the same. Hooks are read from `[hooks]` and from `hooks.json`, and a hook in the repository's `.codex` folder raises SH005.
+
 ## What it reads
+
+Files are looked for where each platform puts them. Claude Code managed settings are read from `/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on Linux and `C:\Program Files\ClaudeCode` on Windows, with the drop-in files in `managed-settings.d/`, and from Claude Code's cached copy of server-managed settings (`remote-settings.json`), which replaces them when it sets anything. That cache is a file in your own folder that any program running as you can write, so shrapnel reads the settings both with and without it and reports the findings of both: the cache can add a finding, never remove one. `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_PLUGIN_CACHE_DIR` and `CODEX_HOME` move the per-user files. They are set in the shell shrapnel runs in, and an agent started elsewhere may not have them, so shrapnel scans the folder they name and the default folder, reports the findings of both, and says so in an SH016 note. On Windows the Program Files folder is the one Windows records, not the one `%ProgramFiles%` names; if the two differ both are read. With `--home` the scan stays inside the folder given: these variables, `%APPDATA%` and the ones below describe your own files and are then ignored. Credential files are also looked for under `%APPDATA%` on Windows (gcloud, GitHub CLI) and where `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `KUBECONFIG` and `DOCKER_CONFIG` point.
 
 | Agent | Files | Coverage |
 | --- | --- | --- |
@@ -173,10 +202,11 @@ Files are read as the agent reads them. Claude Code settings are strict JSON, so
 ## What it will not do
 
 - **It never runs anything.** MCP servers are listed, not started. No network requests are made.
-- **It never records secret values.** Credentials appear as a key name, a file path or `<redacted>`. Paths under your home folder are shown as `~` so a report can be shared without your username.
+- **It never records secret values.** Credentials appear as a key name, a file path or `<redacted>`. Paths under your home folder are shown as `~` so a report can be shared without your username. That covers the spellings shrapnel can derive from the path: either slash, any letter case on Windows and macOS, `file://` URLs (also with the colon written `%3A`), the Git Bash and WSL forms, and a path glued to a one-letter flag such as `-I/home/name/include`. It does not cover Windows short names (`C:\Users\ZAPHOD~1`) or a username that appears on its own, for example as a command argument.
 - **It does not judge intent.** shrapnel reports what an agent is allowed to do. It cannot tell whether an MCP server is malicious, and it does not scan tool descriptions or skills for injected text.
-- **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), server-managed policy fetched at login, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
+- **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), managed policy delivered through the Windows registry or a macOS configuration profile, server-managed policy newer than Claude Code's local cache, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
 - **It does not list a server's live tools.** What a server can do comes from the catalogue, your rules or a guess, as described above.
+- **It does not trust what it prints.** Server names, commands, hook commands and rules come from config files, and a cloned repository writes its own. Control characters, bidi controls, zero-width characters and lone surrogates are spelled out, for example as `<U+001B>`, so a value cannot move the cursor, erase a line or hide text. In the Markdown report values are escaped or put in code spans, so they cannot add headings, table cells, links, images or HTML. The JSON output keeps the raw values, escaped by JSON.
 
 ## Development
 

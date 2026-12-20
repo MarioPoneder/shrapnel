@@ -16,14 +16,15 @@ from pathlib import Path
 from ..context import ScanContext
 from ..reading import list_dir
 from ..model import AgentProfile, Severity
-from ..util import read_json, scrub_rule
+from ..util import read_json, rule_has_credential, scrub_rule
 from .mcp_json import parse_servers
+from ..allow_rules import risky_gemini_tool
 
 
 def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
     profile = AgentProfile(agent="Cursor", approval="not read yet", shell_sandbox="not read yet", network="not read yet")
     paths = [("user", ctx.home / ".cursor" / "mcp.json")]
-    if ctx.project:
+    if ctx.project and ctx.project != ctx.home:
         paths.append(("project", ctx.project / ".cursor" / "mcp.json"))
     for scope, path in paths:
         if (data := read_json(path, lenient=True)) is not None:
@@ -57,7 +58,7 @@ def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
 def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
     profile = AgentProfile(agent="Gemini CLI", approval="default: asks", shell_sandbox="not read yet", network="not read yet")
     paths = [("user", ctx.home / ".gemini" / "settings.json")]
-    if ctx.project:
+    if ctx.project and ctx.project != ctx.home:
         paths.append(("project", ctx.project / ".gemini" / "settings.json"))
     for scope, path in paths:
         data = read_json(path, lenient=True)  # Gemini CLI strips comments before it parses
@@ -72,6 +73,36 @@ def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
         sandbox = tools.get("sandbox", data.get("sandbox"))
         if sandbox not in (None, False):
             profile.shell_sandbox = f"sandbox: {sandbox}"
+        # tools.allowed: "Tool names that bypass the confirmation dialog", for example
+        # run_shell_command(git). The text in brackets is matched as a command prefix.
+        for entry in tools.get("allowed") or [] if isinstance(tools.get("allowed"), list) else []:
+            if isinstance(entry, str):
+                # An entry holds a command prefix, which can hold a token. It is printed only
+                # after the same redaction as a Claude Code permission rule.
+                shown = scrub_rule(entry)
+                profile.allow_rules.append(shown)
+                if rule_has_credential(entry):
+                    ctx.add(
+                        "SH002",
+                        Severity.HIGH,
+                        "Gemini CLI",
+                        f"tools.allowed entry '{ctx.show.text(shown)[:60]}' has a credential written into it",
+                        "The entry holds a command with the secret in it. Anything that can read this file, "
+                        "including the agent itself, gets the credential. Remove the entry and pass the "
+                        "secret through an environment variable.",
+                        path,
+                    )
+                if risky_gemini_tool(entry):
+                    ctx.add(
+                        "SH003",
+                        Severity.MEDIUM,
+                        "Gemini CLI",
+                        f"tools.allowed entry '{shown}' approves code execution or network access without a prompt",
+                        "Gemini CLI runs matching shell commands without the confirmation dialog, so an "
+                        "injected instruction can run its own code or send data out. Narrow the entry to "
+                        "the exact command prefix you need.",
+                        path,
+                    )
     if not profile.config_files and not (ctx.home / ".gemini").is_dir():
         return None
     return profile

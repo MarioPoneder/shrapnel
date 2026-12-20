@@ -9,6 +9,8 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Severity
+from ..util import read_json
+from .claude_code import covers_home
 from ..capabilities import ASKS, AUTO, BLOCKED, READ, ToolPolicy, assess, match_any
 from . import codex_plugins
 from ..util import (
@@ -23,15 +25,31 @@ from ..util import (
     url_has_credential,
 )
 
+from ..readings import WITHOUT_PROJECT, scan_all
+
 AGENT = "Codex"
 
 
 def _codex_home(ctx: ScanContext) -> Path:
-    env = ctx.environ.get("CODEX_HOME")
-    return Path(env) if env else ctx.home / ".codex"
+    return ctx.location("CODEX_HOME") or ctx.home / ".codex"
 
 
 def scan(ctx: ScanContext) -> AgentProfile | None:
+    """Scan Codex. With CODEX_HOME set, ~/.codex is scanned as well; see readings.scan_all()."""
+    default = ctx.home / ".codex"
+    switches = [("CODEX_HOME", "without CODEX_HOME")] if ctx.moved("CODEX_HOME", default) else []
+    if ctx.project is not None:
+        # Codex loads a project's .codex folder only once the project is trusted, and the
+        # user's own config applies everywhere else. A project file cannot lower what is
+        # reported for the user's.
+        switches.append(WITHOUT_PROJECT)
+    profile = scan_all(ctx, switches, _scan_once)
+    if profile is not None:
+        ctx.report_override(AGENT, "CODEX_HOME", default, "its config")
+    return profile
+
+
+def _scan_once(ctx: ScanContext) -> AgentProfile | None:
     home = _codex_home(ctx)
     user_path = home / "config.toml"
     layers: list[tuple[str, Path, dict]] = []
@@ -39,7 +57,7 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
         layers.append(("user", user_path, cfg))
     if ctx.project:
         proj_path = ctx.project / ".codex" / "config.toml"
-        if (cfg := read_toml(proj_path)) is not None:
+        if proj_path != user_path and (cfg := read_toml(proj_path)) is not None:
             layers.append(("project", proj_path, cfg))
     if not layers and not home.is_dir():
         return None
@@ -55,28 +73,64 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
     approval, approval_src = get("approval_policy")
     sandbox, sandbox_src = get("sandbox_mode")
     perms_name, perms_src = get("default_permissions")
+    perms_name = perms_name if isinstance(perms_name, str) else None  # a name; anything else selects nothing
     sww, _ = get("sandbox_workspace_write")
     sww = sww if isinstance(sww, dict) else {}
 
     if isinstance(approval, dict):
-        profile.approval = "granular: " + ", ".join(f"{k}={v}" for k, v in (approval.get("granular") or {}).items())
+        granular = approval.get("granular") if isinstance(approval.get("granular"), dict) else {}
+        profile.approval = "granular: " + ", ".join(f"{k}={v}" for k, v in granular.items())
     else:
         profile.approval = str(approval) if approval else "default (on-request)"
 
-    if perms_name:
+    # "If sandbox_mode appears in any loaded config file ... Codex uses those older sandbox
+    # settings instead of default_permissions." Which of the two a given Codex version obeys
+    # cannot be told from the file, so when either one takes the sandbox away, that is what
+    # is reported.
+    named: dict = {}
+    full = sandbox == "danger-full-access" or perms_name == ":danger-full-access"
+    if full and sandbox and perms_name and (sandbox == "danger-full-access") != (perms_name == ":danger-full-access"):
+        profile.shell_sandbox = f"sandbox_mode {sandbox} and permission profile {perms_name} disagree; the wider one is reported"
+        profile.notes.append(
+            "sandbox_mode and default_permissions are both set and only one of them is danger-full-access. Codex "
+            "documents that sandbox_mode wins; shrapnel reports the one without a sandbox, in case this Codex does not")
+    elif sandbox:
+        profile.shell_sandbox = str(sandbox)
+        if perms_name:
+            profile.notes.append(f"default_permissions = {perms_name} is not used: sandbox_mode is set and wins")
+    elif perms_name:
         profile.shell_sandbox = f"permission profile {perms_name}"
-        full = perms_name == ":danger-full-access"
+        table, _ = get("permissions")
+        named = table.get(perms_name) if isinstance(table, dict) and isinstance(table.get(perms_name), dict) else {}
     else:
-        profile.shell_sandbox = str(sandbox) if sandbox else "default (read-only until the folder is trusted)"
-        full = sandbox == "danger-full-access"
+        profile.shell_sandbox = "default (read-only until the folder is trusted)"
 
     if full:
         profile.shell_sandbox += ": no sandbox, commands run with your full user rights"
         profile.network = "unrestricted"
         profile.write_scope = ["anywhere you can write"]
     else:
-        profile.write_scope = ["the workspace"] + [str(r) for r in sww.get("writable_roots", []) or []]
-        net = sww.get("network_access")
+        if named:  # [permissions.<name>.filesystem] maps a path to read, write or deny
+            files = named.get("filesystem") if isinstance(named.get("filesystem"), dict) else {}
+            roots = [str(k) for k, v in files.items() if v == "write"]
+            network = named.get("network") if isinstance(named.get("network"), dict) else {}
+            net = network.get("enabled") is True
+        else:
+            listed = sww.get("writable_roots") if isinstance(sww.get("writable_roots"), list) else []
+            roots = [str(r) for r in listed] if sandbox != "read-only" else []
+            net = sww.get("network_access") if sandbox != "read-only" else False
+        profile.write_scope = ["the workspace"] + roots
+        for root in roots:
+            if root == ":root" or covers_home(ctx, root):
+                ctx.add(
+                    "SH011",
+                    Severity.HIGH,
+                    AGENT,
+                    f"Sandboxed commands may write to '{root}'",
+                    "This writable root takes in your home folder, so the sandbox no longer keeps "
+                    "commands away from your credentials and other projects.",
+                    sandbox_src or perms_src or "",
+                )
         profile.network = "allowed from the sandbox" if net else "blocked in the sandbox"
         if net:
             ctx.add(
@@ -107,7 +161,7 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
             AGENT,
             "Sandbox is off (danger-full-access)",
             "Approved commands can read every file you can and reach any host.",
-            sandbox_src or perms_src,
+            (sandbox_src if sandbox == "danger-full-access" else perms_src) or sandbox_src or perms_src,
         )
     elif never:
         ctx.add(
@@ -127,9 +181,42 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
             inherit = sep["inherit"]
     profile.notes.append(f"shell environment inherit: {inherit or 'all (default)'}")
 
-    for scope, path, cfg in layers:
+    # Hooks come from [hooks] in each config.toml and from a hooks.json beside it. A hook in
+    # the project's .codex folder was written by the repository and runs once it is trusted.
+    hook_sources = [(scope, path, cfg) for scope, path, cfg in layers]
+    for scope, folder in [("user", home)] + ([("project", ctx.project / ".codex")] if ctx.project and ctx.project / ".codex" != home else []):
+        data = read_json(folder / "hooks.json")
+        if data is not None:
+            profile.config_files.append(ctx.show(folder / "hooks.json"))
+            hook_sources.append((scope, folder / "hooks.json", data))
+    for scope, path, cfg in hook_sources:
+        seen = len(profile.hooks)
         _hooks(ctx, profile, cfg, path)
+        for hook in profile.hooks[seen:] if scope == "project" else ():
+            ctx.add(
+                "SH005",
+                Severity.MEDIUM,
+                AGENT,
+                f"Repository hook on {hook.event} runs '{ctx.show.text(hook.command)[:60]}'",
+                "A hook in the repository's .codex folder runs on every teammate's machine with their "
+                "full rights once they trust the project. Review changes to it like code.",
+                path,
+            )
+    for scope, path, cfg in layers:
         _mcp(ctx, profile, cfg, scope, path, never, full)
+
+    # Before Codex 0.134.0 a top-level `profile` key applied [profiles.<name>] over these settings.
+    selected, _ = get("profile")
+    profiles, _ = get("profiles")
+    overlay = profiles.get(selected) if isinstance(selected, str) and isinstance(profiles, dict) else None
+    if isinstance(overlay, dict):
+        # Only the documented values are repeated; anything else in their place is not echoed.
+        documented = {"approval_policy": ("untrusted", "on-failure", "on-request", "never"),
+                      "sandbox_mode": ("read-only", "workspace-write", "danger-full-access")}
+        changed = ", ".join(f"{k} = {overlay[k]}" for k, values in documented.items()
+                            if isinstance(overlay.get(k), str) and overlay[k] in values)
+        if changed:
+            profile.notes.append(f"profile '{selected}' sets {changed}; Codex before 0.134.0 applied it, later versions ignore it")
     codex_plugins.scan(ctx, profile, home, layers, never, full)
     return profile
 
