@@ -15,12 +15,11 @@ from ..util import (
     args_have_credential,
     bearer_in_header,
     command_line,
+    hook_command,
     looks_like_inline_secret,
     plain_target,
     read_toml,
-    scrub_text,
     scrub_url,
-    text_has_credential,
     url_has_credential,
 )
 
@@ -143,9 +142,9 @@ def _hooks(ctx: ScanContext, profile: AgentProfile, cfg: dict, path: Path) -> No
         for group in groups if isinstance(groups, list) else []:
             for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
                 if isinstance(h, dict) and h.get("command"):
-                    command = str(h["command"])
-                    profile.hooks.append(Hook(AGENT, str(event), scrub_text(command), ctx.show(path)))
-                    if text_has_credential(command):
+                    command, has_credential = hook_command(h["command"])
+                    profile.hooks.append(Hook(AGENT, str(event), command, ctx.show(path)))
+                    if has_credential:
                         ctx.add(
                             "SH002",
                             Severity.HIGH,

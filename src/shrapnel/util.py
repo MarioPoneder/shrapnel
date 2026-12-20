@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import shlex
 import tomllib
 from pathlib import Path
@@ -32,6 +31,18 @@ from .redact import (  # noqa: E402,F401
 def command_line(command: object, args: object) -> str:
     """A server's command and arguments as one line, with secrets hidden."""
     return " ".join(shlex.quote(p) for p in scrub_args(command_parts(command, args)))
+
+
+def hook_command(command: object) -> tuple[str, bool]:
+    """A hook's command with secrets hidden, and whether a credential is written into it.
+
+    A command is shell text. One given as a list is an argument list and is read as one.
+    """
+    if isinstance(command, list):
+        return command_line(command, None), args_have_credential(command, None)
+    if isinstance(command, bool) or not isinstance(command, (str, int, float)):
+        return "<not text>", False
+    return scrub_text(str(command)), text_has_credential(str(command))
 
 
 def read_json(path: Path) -> dict | None:

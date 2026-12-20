@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, Severity
-from ..util import read_json, rule_has_credential, scrub_rule, scrub_text, text_has_credential
+from ..util import hook_command, read_json, rule_has_credential, scrub_rule
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
 from . import plugins
 from .mcp_json import parse_servers
@@ -130,9 +130,9 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
             for group in groups if isinstance(groups, list) else []:
                 for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
                     if isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command"):
-                        command = scrub_text(str(h["command"]))
+                        command, has_credential = hook_command(h["command"])
                         profile.hooks.append(Hook(AGENT, str(event), command, ctx.show(path)))
-                        if text_has_credential(str(h["command"])):
+                        if has_credential:
                             ctx.add(
                                 "SH002",
                                 Severity.HIGH,

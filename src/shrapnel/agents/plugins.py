@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Plugin, Severity
-from ..util import read_json, scrub_text
+from ..util import hook_command, read_json
 from .mcp_json import parse_servers
 
 AGENT = "Claude Code"
@@ -134,7 +134,7 @@ def scan(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -> li
                         if isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command"):
                             plugin.hook_count += 1
                             if on:
-                                profile.hooks.append(Hook(AGENT, str(event), scrub_text(str(h["command"])), f"plugin {plugin_id}"))
+                                profile.hooks.append(Hook(AGENT, str(event), hook_command(h["command"])[0], f"plugin {plugin_id}"))
 
         if on and plugin.hook_count:
             ctx.add(
