@@ -177,7 +177,7 @@ def test_diff_output_is_filtered_too(tmp_path):
     text = diff(old, json.loads(json.dumps(new)))
     assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", text)
     for line in text.splitlines():
-        assert not line.startswith("#") or re.match(r"^(# Blast radius changes: |## (New findings|Resolved findings|MCP servers added) )", line), line
+        assert not line.startswith("#") or re.match(r"^(# Blast radius changes: |## (New findings|Resolved findings|MCP servers added|MCP servers changed|Allow rules added or removed) )", line), line
         assert not re.search(r"[<\[`]", outside_code_spans(line)), line
 
 

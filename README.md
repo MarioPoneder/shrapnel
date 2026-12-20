@@ -71,7 +71,7 @@ shrapnel scan                       # short summary: each agent and its top risk
 shrapnel scan --verbose             # full Markdown report with details and fixes
 shrapnel scan --no-project          # user-level config only
 shrapnel scan --format json -o today.json
-shrapnel diff last-week.json today.json   # what changed since the last scan
+shrapnel diff last-week.json today.json   # findings, MCP servers and allow rules that changed
 shrapnel scan --fail-on high        # exit 1 if anything high or critical turns up
 ```
 
