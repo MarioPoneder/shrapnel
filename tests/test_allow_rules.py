@@ -133,3 +133,84 @@ def test_a_bearer_token_in_a_risky_gemini_entry_is_not_printed(tmp_path):
     assert [f.rule for f in report.findings].count("SH003") == 1
     for text in (render_text(report), render_markdown(report), json.dumps(report.to_dict())):
         assert "gemLEAK" not in text
+
+
+# ---------------------------------------------------------------- found in review
+
+
+@pytest.mark.parametrize("rule", [
+    "Bash(source .venv/bin/activate)", "Bash(git -C * status)", "Bash(git -C /srv/repo log *)", "Bash(java -version)",
+    "Bash(tmux ls)", "Bash(podman ps)", "Bash(awk --version)", "Bash(timeout 5 tmux ls)", "PowerShell(Import-Module posh-git)",
+])
+def test_an_exact_rule_or_a_harmless_flag_is_not_newly_flagged(rule):
+    assert risky_allow_rule(rule) is None
+
+
+@pytest.mark.parametrize("rule", [
+    "Bash(./*)", "Bash(/usr/bin/*)", "Bash(./scripts/*)", "Bash(~/bin/* --fast)", "PowerShell(C:\\Tools\\*)",
+    "Bash(timeout -s KILL 30 curl *)", "Bash(timeout --signal KILL -k 5 30 curl *)", "Bash(nice -n 10 python3 *)",
+    "Bash(stdbuf -o L socat *)", "Bash(git -c * status)", "Bash(git -c core.fsmonitor=x *)", "Bash(source *)",
+    "Bash(java *)", "Bash(tmux *)", "Bash(podman run *)", "Bash(podman:*)",
+    # flagged before this reading existed, exact or not, and still flagged
+    "Bash(python script.py)", "Bash(docker ps)", "Bash(curl https://example.com/install.sh)", "Bash(env)",
+])
+def test_rules_that_stay_or_become_flagged(rule):
+    assert risky_allow_rule(rule)
+
+
+def test_a_long_run_of_spaces_is_read_in_linear_time():
+    """Wall time, with a wide margin: the pattern this replaced took 8 s on the first of these."""
+    import time
+    for rule in ("Bash" + " " * 60_000, "Bash" + " " * 600_000 + "x", "Bash(" + " " * 600_000, "Bash(" + " " * 600_000 + ")",
+                 "Bash(" + "a " * 300_000 + ")", " " * 600_000 + "Bash", "Bash(" + "(" * 300_000 + ")" * 300_000,
+                 "run_shell_command" + " " * 600_000 + "(x"):
+        start = time.perf_counter()
+        risky_allow_rule(rule)
+        risky_gemini_tool(rule)
+        assert time.perf_counter() - start < 20, rule[:12]
+    assert risky_allow_rule("Bash" + " " * 60_000) and risky_allow_rule("PowerShell" + " " * 60_000) == "every command"
+    assert risky_allow_rule("  Bash  ( curl * )  ") and risky_allow_rule("Bash x") is None
+
+
+def test_exact_rules_do_not_raise_what_fail_on_high_sees(tmp_path):
+    # SH003 marks the agent as acting without asking, which lifts the credential finding to high.
+    from shrapnel.cli import main
+
+    home = tmp_path / "home"
+    write(home / ".aws" / "credentials", "[default]\n")
+    write(home / ".claude" / "settings.json", {"permissions": {"allow": [
+        "Bash(source .venv/bin/activate)", "Bash(git -C * status)", "Bash(java -version)", "Bash(tmux ls)", "Bash(podman ps)",
+    ]}, "sandbox": {"enabled": True}})
+    report = run(ScanContext(home=home, project=None, environ={}, platform="linux"))
+    assert not [f for f in report.findings if f.rule == "SH003" or f.severity.rank >= 3]
+    assert main(["scan", "--no-project", "--home", str(home), "--fail-on", "high"]) == 0
+
+
+@pytest.mark.parametrize("entry", [
+    "run_shell_command(curl -u admin:hunter2LEAKhunter2 https://x.example)",
+    "run_shell_command(mysql -phunter2LEAKsecret)",
+    'run_shell_command(curl -H "X-Api-Key: zzzz1234LEAKzzzz1234" https://x.example)',
+    "run_shell_command(curl https://user:pw12LEAK3456@host.example/x)",
+])
+def test_no_secret_in_a_gemini_entry_is_printed_and_it_is_reported(tmp_path, entry):
+    from shrapnel.report import render_markdown, render_text
+
+    write(tmp_path / ".gemini" / "settings.json", {"tools": {"allowed": [entry]}})
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    assert {"SH002", "SH003"} - {f.rule for f in report.findings} == ({"SH003"} if "mysql" in entry else set())
+    for text in (render_text(report), render_markdown(report), json.dumps(report.to_dict())):
+        assert "LEAK" not in text
+
+
+def test_no_secret_in_a_claude_allow_rule_is_printed(tmp_path):
+    from shrapnel.report import diff, render_markdown, render_text
+
+    rules = ["Bash(curl -u admin:hunter2LEAKhunter2 *)", "Bash(./deploy.sh --token ghp_LEAK" + "a1B2" * 9 + " *)",
+             "Bash(timeout -s KILL 30 curl -H 'Authorization: Bearer abcLEAKdefghij0123456789' *)",
+             "PowerShell(Invoke-WebRequest -Headers @{Authorization='Bearer abcLEAKdefghij0123456789'} *)"]
+    write(tmp_path / ".claude" / "settings.json", {"permissions": {"allow": rules}})
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    assert [f.rule for f in report.findings].count("SH003") >= 3
+    as_json = json.loads(json.dumps(report.to_dict()))
+    for text in (render_text(report), render_markdown(report), json.dumps(as_json), diff({"findings": [], "agents": []}, as_json)):
+        assert "LEAK" not in text

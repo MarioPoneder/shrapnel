@@ -16,10 +16,9 @@ from pathlib import Path
 from ..context import ScanContext
 from ..reading import list_dir
 from ..model import AgentProfile, Severity
-from ..util import read_json, scrub_rule
+from ..util import read_json, rule_has_credential, scrub_rule
 from .mcp_json import parse_servers
 from ..allow_rules import risky_gemini_tool
-from ..util import scrub_args
 
 
 def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
@@ -79,9 +78,20 @@ def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
         for entry in tools.get("allowed") or [] if isinstance(tools.get("allowed"), list) else []:
             if isinstance(entry, str):
                 # An entry holds a command prefix, which can hold a token. It is printed only
-                # after the same redaction as a server's arguments.
-                shown = scrub_args([entry])[0]
+                # after the same redaction as a Claude Code permission rule.
+                shown = scrub_rule(entry)
                 profile.allow_rules.append(shown)
+                if rule_has_credential(entry):
+                    ctx.add(
+                        "SH002",
+                        Severity.HIGH,
+                        "Gemini CLI",
+                        f"tools.allowed entry '{ctx.show.text(shown)[:60]}' has a credential written into it",
+                        "The entry holds a command with the secret in it. Anything that can read this file, "
+                        "including the agent itself, gets the credential. Remove the entry and pass the "
+                        "secret through an environment variable.",
+                        path,
+                    )
                 if risky_gemini_tool(entry):
                     ctx.add(
                         "SH003",

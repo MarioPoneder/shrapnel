@@ -131,6 +131,8 @@ SH003 reads an allow rule the way Claude Code [matches it](https://code.claude.c
 - A `*` inside the first word matches every program that starts that way. `Bash(c*)` takes in `curl` and is flagged. `Bash(ls*)` matches `ls` and `lsof` and is not.
 - A shell, an interpreter, a runner or a network tool approves whatever follows it: `Bash(sh -c *)`, `Bash(python *)`, `Bash(npx *)`, `Bash(docker exec *)`, `Bash(curl *)`, `PowerShell(Invoke-Expression *)`, `Bash(pwsh -Command *)`, `Bash(cmd /c *)`. The program is recognised by path (`/usr/bin/curl`), with `.exe`, and behind what Claude Code strips before matching: `VAR=value`, `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin`.
 - A broad tool is flagged when the `*` follows it directly or follows a subcommand that runs things: `Bash(git *)`, `Bash(npm *)`, `Bash(make *)`, `Bash(uv run *)`, `Bash(npm install *)`, `Bash(gh api *)`. `Bash(git commit *)` and `Bash(npm run *)` are not.
+- A `*` in a folder approves every program there: `Bash(./*)`, `Bash(/usr/bin/*)`.
+- A rule with no `*` matches one command and cannot be steered, so an exact rule for a program added to the list with this reading is not flagged: `Bash(source .venv/bin/activate)`, `Bash(tmux ls)`, `Bash(java -version)`. Exact rules for the programs flagged by earlier versions, such as `Bash(python script.py)`, still are. `git -C`, which only changes folder, is not `git -c`.
 - `WebFetch` and `WebFetch(domain:*)` approve every URL.
 - Gemini CLI `tools.allowed` entries are read the same way: `run_shell_command` approves every command, and `run_shell_command(git)` is a prefix, like `Bash(git *)`.
 

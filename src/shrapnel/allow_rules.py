@@ -26,6 +26,12 @@ from __future__ import annotations
 
 import re
 
+# The programs in the pattern below. A rule that names one was flagged before whatever came
+# after it, and still is.
+_LEGACY_PROGRAMS = {"sudo", "sh", "bash", "zsh", "fish", "python", "node", "deno", "bun", "ruby", "perl", "php", "npx",
+                    "uvx", "pipx", "curl", "wget", "nc", "ncat", "ssh", "scp", "rsync", "docker", "kubectl", "eval",
+                    "env", "xargs", "aws", "gcloud", "az"}
+
 # The rule shapes shrapnel has always flagged. Kept as they were, so nothing found before is
 # lost; everything below adds to them.
 _LEGACY = re.compile(
@@ -34,7 +40,26 @@ _LEGACY = re.compile(
     re.IGNORECASE,
 )
 
-_RULE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\((.*)\))?\s*$", re.DOTALL)
+_TOOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _parts(rule: str) -> tuple[str, str | None] | None:
+    """Tool and what is in its brackets (None without brackets), or None when it is not a rule.
+
+    Done by hand: one pattern for the whole rule has to try every way of sharing a long run
+    of spaces between its parts, which takes seconds on a rule of a few thousand characters.
+    """
+    rule = rule.strip()
+    m = _TOOL.match(rule)
+    if not m:
+        return None
+    rest = rule[m.end():].lstrip()
+    if not rest:
+        return m.group(0), None
+    if rest.startswith("(") and rest.endswith(")"):
+        return m.group(0), rest[1:-1]
+    return None
+
 
 # Programs whose arguments are a command, code or a destination.
 _SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "busybox", "nu", "elvish", "xonsh",
@@ -89,6 +114,13 @@ _BROAD: dict[str, set[str]] = {
 _WRAPPERS = {"timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "noglob"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _WRAPPER_ARGUMENT = re.compile(r"^(-.*|\d+(\.\d+)?[smhd]?)$")
+# Wrapper options that take their value as the next word: timeout -s KILL 30 curl ...
+_WRAPPER_VALUE_OPTIONS = {
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "time": {"-f", "--format", "-o", "--output"},
+}
 _WORDS = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
 
 
@@ -115,13 +147,22 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
     while words and _program(words[0]) in _WRAPPERS:
         if words[1:2] in (["-v"], ["-V"]):
             return None  # `command -v name` looks a command up; it does not run one
+        takes_value = _WRAPPER_VALUE_OPTIONS.get(_program(words[0]), set())
         words = words[1:]
         while words and _WRAPPER_ARGUMENT.match(words[0]):
-            words = words[1:]
+            # An option's value is not the program: after `-s` comes the signal's name.
+            words = words[2:] if words[0] in takes_value else words[1:]
     if not words:
         return None
     if words[0].startswith("*"):
         return "any program"  # the wildcard stands in for the program
+    if re.search(r"[\\/]\*$", words[0].strip("\"'")):
+        # Bash(./*) and Bash(/usr/bin/*): every program in the folder, and for ./ every
+        # script the agent writes there itself.
+        return "any program in that folder"
+    # A rule without a wildcard matches that one command and nothing else, so an injected
+    # instruction cannot steer it. The programs flagged before this reading existed still are.
+    exact = "*" not in spec
     if "*" in words[0]:
         # Bash(ls*) matches `ls -la` and `lsof`: every program whose name starts that way, and
         # every argument. Risky when one of those programs is: Bash(c*) takes in curl.
@@ -133,6 +174,8 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
         return f"every '{start}' subcommand" if start in _BROAD and words[0].endswith("*") else None
     name = _program(words[0])
     if name in _RUNS_ANYTHING or (powershell and name in _POWERSHELL):
+        if exact and name not in _LEGACY_PROGRAMS:
+            return None
         return f"'{name}' runs commands or code, or reaches the network"
     if name in _BROAD:
         rest = words[1:]
@@ -141,7 +184,11 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
         after = [w for w in rest[1:] if w != "--"]
         if name == "direnv":
             after = after[1:]  # direnv exec DIR command
-        if rest and rest[0].lower() in _BROAD[name] and after and after[0].startswith("*"):
+        # A flag keeps its case: git -c sets a config value, git -C only changes folder.
+        sub = rest[0] if rest and rest[0].startswith("-") else rest[0].lower() if rest else ""
+        if name == "git" and sub == "-c" and any("*" in w for w in rest[1:]):
+            return "'git -c' sets a config value, and some of them name a program to run"
+        if sub in _BROAD[name] and after and after[0].startswith("*"):
             return f"'{name} {rest[0]}' runs what follows"
     return None
 
@@ -150,10 +197,10 @@ def risky_allow_rule(rule: str) -> str | None:
     """Why an allow rule approves arbitrary code or network use, or None when it does not."""
     if _LEGACY.match(rule.strip()):
         return "runs commands or code, or reaches the network"
-    m = _RULE.match(rule)
-    if not m:
+    parts = _parts(rule)
+    if parts is None:
         return None
-    tool, spec = m.group(1).lower(), m.group(2)
+    tool, spec = parts[0].lower(), parts[1]
     if tool in ("bash", "powershell"):
         return _shell_rule(spec, powershell=tool == "powershell")
     if tool == "webfetch" and (spec is None or spec.strip() in ("", "*", "domain:*")):
@@ -163,11 +210,11 @@ def risky_allow_rule(rule: str) -> str | None:
 
 def risky_gemini_tool(entry: str) -> str | None:
     """The same for a Gemini CLI `tools.allowed` entry such as run_shell_command(git)."""
-    m = _RULE.match(entry)
-    if not m or m.group(1) != "run_shell_command":
+    parts = _parts(entry)
+    if parts is None or parts[0] != "run_shell_command":
         return None
     # Gemini matches the text in brackets as a prefix of the command.
-    return _shell_rule(None if m.group(2) is None else m.group(2).strip() + " *", powershell=False)
+    return _shell_rule(None if parts[1] is None else parts[1].strip() + " *", powershell=False)
 
 
 class _Matcher:
