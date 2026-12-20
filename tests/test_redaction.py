@@ -416,9 +416,160 @@ def test_hostile_input_does_not_stall_the_scrubber():
         assert time.perf_counter() - start < 5, text[:20]
 
 
-# ---------------------------------------------------------------- other places a secret was printed
+# ---------------------------------------------------------------- a name with a colon is not always a key
 
 S = "hunter2Zq9xK7mP4wLEAK"  # a made-up secret with no known prefix
+
+NAMES_WITH_A_COLON = [
+    "npm run auth:generate-keys", "npm run auth:check-session-tokens", "npm run auth:login", "bin/rails credentials:edit",
+    "docker run auth-service:latest-2024-build", "docker run --rm ghcr.io/org/auth-service:v1.2.3-alpine3.19",
+    "ssh auth.internal:2222", "php artisan passport:install", "kubectl port-forward svc/auth-token-svc 8080:80",
+    "git commit -m 'password: do not log it anywhere'", 'git commit -m "fix auth: handle token refresh properly"',
+]
+
+
+@pytest.mark.parametrize("text", NAMES_WITH_A_COLON)
+def test_a_readable_value_after_a_secret_sounding_name_is_shown_and_not_reported(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+    assert not rule_has_credential(f"Bash({text})")
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", text]
+    assert not args_have_credential("sh", ["-c", text])
+
+
+def test_a_plugin_skill_and_an_image_tag_raise_nothing(tmp_path):
+    rules = ["Bash(npm run auth:generate-keys)", "Skill(token-manager:rotate-everything)",
+             "Bash(docker run auth-service:latest-2024-build)", "Bash(git commit -m 'password: do not log it anywhere')"]
+    write(tmp_path / ".claude" / "settings.json", {
+        "permissions": {"allow": rules},
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "npm run auth:check-session-tokens"}]}]},
+    })
+    write(tmp_path / ".claude.json", {"mcpServers": {"c": {"command": "docker", "args": ["run", "ghcr.io/org/auth-service:v1.2.3-alpine3.19"]}}})
+    report = scan(tmp_path)
+    assert not [f.title for f in report.findings if f.rule == "SH002"]
+    cc = report.agents[0]
+    assert cc.allow_rules == rules and cc.hooks[0].command == "npm run auth:check-session-tokens"
+    assert cc.mcp_servers[0].target == "docker run ghcr.io/org/auth-service:v1.2.3-alpine3.19"
+
+
+@pytest.mark.parametrize("text,shown", [
+    (f"srv password:{S}", "srv password:<redacted>"),
+    (f"srv token:{S}", "srv token:<redacted>"),
+    (f"srv -token:{S}", "srv -token:<redacted>"),
+    ("srv auth:0a1b2c3d4e5f60718293a4b5c6d7e8f9zzSECRET", "srv auth:<redacted>"),
+    ("srv token:123e4567-e89b-12d3-a456-426614174000", "srv token:<redacted>"),
+    ("srv api-key:xkqzvbnmwrtpLEAK", "srv api-key:<redacted>"),  # letters only, but no word
+    (f'curl -d \'{{"token":"{S}"}}\' https://x.example', 'curl -d \'{"token":<redacted>\' https://x.example'),
+    (f"curl -H 'Authorization: Bearer {S}' https://x.example", "curl -H 'Authorization: Bearer <redacted>' https://x.example"),
+    (f"curl -H 'X-Api-Key: {S}' https://x.example", "curl -H 'X-Api-Key: <redacted>' https://x.example"),
+])
+def test_a_random_value_after_a_secret_sounding_name_stays_hidden_and_reported(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+
+
+def test_a_password_after_a_colon_is_hidden_however_readable():
+    # The name says password, so the value is one, readable or not.
+    assert scrub_text("srv password:hunter2") == "srv password:<redacted>"
+    assert scrub_text("srv db_passwd:correct-horse") == "srv db_passwd:<redacted>"
+    assert scrub_text('srv --config {"token":"word"}') == 'srv --config {"token":<redacted>'  # quoted: a value, not a script name
+    assert scrub_text("echo 'password: hunter2'") == "echo 'password: <redacted>'"  # one word is a value, not a sentence
+    assert scrub_text("echo 'Authorization: do not log it anywhere'") == "echo 'Authorization: <redacted>'"
+
+
+# ---------------------------------------------------------------- headers written in other ways
+
+
+def test_a_header_with_no_space_after_the_colon_keeps_its_scheme_and_hides_the_value():
+    args = ["npx", "srv", "--header", f"Authorization:Bearer {S}"]
+    assert scrub_args(args) == ["npx", "srv", "--header", "Authorization:Bearer <redacted>"]
+    assert args_have_credential(args[0], args[1:])
+    assert scrub_text(f"curl -H 'Authorization:Bearer {S}' https://x.example") == "curl -H 'Authorization:Bearer <redacted>' https://x.example"
+    assert scrub_text(f"curl -H Authorization:Bearer {S} https://x.example") == "curl -H Authorization:Bearer <redacted> https://x.example"
+
+
+def test_a_header_spread_over_separate_arguments_hides_the_value():
+    args = ["npx", "srv", "--header", "Authorization:", "Bearer", S]
+    assert scrub_args(args) == ["npx", "srv", "--header", "Authorization:", "Bearer", "<redacted>"]
+    assert args_have_credential(args[0], args[1:])
+    assert scrub_args(["npx", "srv", "--header", "Authorization:", f"Bearer {S}"])[-1] == "Bearer <redacted>"
+    # Without a scheme word nothing says a credential follows.
+    assert scrub_text("grep -r password: src") == "grep -r password: src"
+    assert scrub_args(["srv", "--note", "token:", "Bearer"]) == ["srv", "--note", "token:", "Bearer"]
+
+
+# ---------------------------------------------------------------- flags
+
+
+@pytest.mark.parametrize("flag", ["--key", "--pass", "--pat", "--pwd"])
+def test_a_short_secret_flag_hides_its_value_after_an_equals_sign_too(flag):
+    assert scrub_args(["npx", "srv", flag, S]) == ["npx", "srv", flag, "<redacted>"]
+    assert scrub_args(["npx", "srv", f"{flag}={S}"]) == ["npx", "srv", f"{flag}=<redacted>"]
+    assert scrub_text(f"srv {flag}={S} run") == f"srv {flag}=<redacted> run"
+    assert "LEAK" not in command_line("npx", ["srv", f"{flag}={S} and more"])
+    assert scrub_args(["npx", "srv", f"{flag}=${{SRV_KEY}}"]) == ["npx", "srv", f"{flag}=${{SRV_KEY}}"]
+
+
+def test_a_flag_name_with_accents_is_read_without_them():
+    assert scrub_args(["npx", "srv", "--tökén", S]) == ["npx", "srv", "--tökén", "<redacted>"]
+    assert scrub_text(f"srv --tökén {S}") == "srv --tökén <redacted>"
+    assert scrub_text(f"srv --pässwörd={S}") == "srv --pässwörd=<redacted>"
+    assert scrub_text(f"srv tökén={S}") == "srv tökén=<redacted>"
+    assert args_have_credential("npx", ["srv", "--tökén", S])
+
+
+# ---------------------------------------------------------------- one program's rules follow the program
+
+PROGRAM_CASES = [
+    (f"cd /srv && curl -u admin:{S} https://x.example/api", "cd /srv && curl -u admin:<redacted> https://x.example/api"),
+    (f"curl -uadmin:{S} https://x.example/api", "curl -uadmin:<redacted> https://x.example/api"),
+    (f"curl -sSu admin:{S} https://x.example/api", "curl -sSu admin:<redacted> https://x.example/api"),
+    (f"curl --user=admin:{S} https://x.example/api", "curl --user=admin:<redacted> https://x.example/api"),
+    (f"true; /usr/bin/curl --user admin:{S} https://x.example", "true; /usr/bin/curl --user admin:<redacted> https://x.example"),
+    (f"cat list | xargs curl -u admin:{S}", "cat list | xargs curl -u admin:<redacted>"),
+    (f"sudo mysql -uroot -p{S} db", "sudo mysql -uroot -p<redacted> db"),
+    (f"sudo -u dba mysql -p{S}", "sudo -u dba mysql -p<redacted>"),
+    (f"docker exec db mysql -p{S}", "docker exec db mysql -p<redacted>"),
+    (f"docker exec -it -e TZ=UTC db mysql -p{S}", "docker exec -it -e TZ=UTC db mysql -p<redacted>"),
+    (f"docker compose exec db mysqldump -p{S} app", "docker compose exec db mysqldump -p<redacted> app"),
+    (f"kubectl exec db-0 -- mysql -p{S}", "kubectl exec db-0 -- mysql -p<redacted>"),
+    (f"LANG=C env TZ=UTC mysql -p{S}", "LANG=C env TZ=UTC mysql -p<redacted>"),
+    (f"if mysql -p{S} -e 'select 1'; then echo up; fi", "if mysql -p<redacted> -e 'select 1'; then echo up; fi"),
+    (f"cd /srv\nmysql -p{S} db", "cd /srv\nmysql -p<redacted> db"),
+    (f"echo $(mysql -p{S} -e 'select 1')", "echo $(mysql -p<redacted> -e 'select 1')"),
+    (f"sshpass -p{S} ssh host", "sshpass -p<redacted> ssh host"),
+    (f"cd x; sshpass -p {S} ssh host", "cd x; sshpass -p <redacted> ssh host"),
+    (f"timeout 30 sshpass -p {S} ssh host", "timeout 30 sshpass -p <redacted> ssh host"),
+]
+
+
+@pytest.mark.parametrize("text,shown", PROGRAM_CASES)
+def test_program_rules_apply_to_every_command_in_a_line(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_args(["bash", "-c", text]) == ["bash", "-c", shown]
+    assert args_have_credential("bash", ["-c", text])
+
+
+def test_program_rules_apply_behind_a_wrapper_in_an_argument_list():
+    assert scrub_args(["sudo", "mysql", "-uroot", f"-p{S}"]) == ["sudo", "mysql", "-uroot", "-p<redacted>"]
+    assert scrub_args(["docker", "exec", "db", "mysql", f"-p{S}"]) == ["docker", "exec", "db", "mysql", "-p<redacted>"]
+    assert args_have_credential("docker", ["exec", "db", "mysql", f"-p{S}"])
+
+
+@pytest.mark.parametrize("text", [
+    "find /var/lib/mysql -print", "ls /usr/local/mysql -print0", "echo mysql -pfoo", "grep curl -u notes.txt",
+    "docker run mysql -p3306", "docker logs mysql -plain", "sudo -u mysql mysqld -p3306", "tar -xf sshpass -pv",
+    "git log --author=curl -u", "curl -sS https://x.example/menu", "rsync -pu src dst",
+])
+def test_program_rules_stay_tied_to_the_command_position(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+# ---------------------------------------------------------------- other places a secret was printed
 
 
 def test_only_a_plausible_op_reference_is_shown():
@@ -436,3 +587,65 @@ def test_a_session_id_in_a_url_path_is_hidden_and_reported():
     assert scrub_args(["srv", f"https://x.example/a;jsessionid={S}"]) == ["srv", "https://x.example/a;jsessionid=<redacted>"]
     assert scrub_url("https://x.example/a;v=2;lang=en") == "https://x.example/a;v=2;lang=en"
     assert not url_has_credential("https://x.example/a;v=2;lang=en")
+
+
+def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():
+    assert scrub_text(f"docker login -u me --password-stdin ghcr.io <<< {S}") == "docker login -u me --password-stdin ghcr.io <<< <redacted>"
+    assert scrub_text(f"docker login -u me --password-stdin ghcr.io <<<{S}") == "docker login -u me --password-stdin ghcr.io <<<<redacted>"
+    assert text_has_credential(f"docker login -u me --password-stdin ghcr.io <<< {S}")
+    assert scrub_text('docker login --password-stdin ghcr.io <<< "$CR_PAT"') == 'docker login --password-stdin ghcr.io <<< "$CR_PAT"'
+    assert scrub_text(f"printf '%s' {S} | gh auth login --with-token") == "printf <redacted> <redacted> | gh auth login --with-token"
+    assert scrub_text("wc -l <<< some-words-here") == "wc -l <<< some-words-here"  # no secret flag, no secret
+
+
+# ---------------------------------------------------------------- what is shown is not garbled
+
+
+def test_a_command_substitution_is_a_pointer_and_is_shown_whole():
+    for text in ("TOKEN=$(cat t) ./run.sh", "TOKEN=`cat t` ./run.sh", 'TOKEN="$(cat ~/.token)" ./run.sh', "export GH_TOKEN=$(gh auth token); gh pr list",
+                 "TOKEN=$(vault read -field=token secret/x) ./deploy.sh", "srv --token $(cat t) --port 80", "srv --token ${SRV_TOKEN} --port 80"):
+        assert scrub_text(text) == text
+        assert not text_has_credential(text)
+        assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+    # The command inside it is scrubbed like any other.
+    assert scrub_text(f"TOKEN=$(curl -u admin:{S} https://x.example) ./run.sh") == "TOKEN=$(curl -u admin:<redacted> https://x.example) ./run.sh"
+    assert text_has_credential(f"TOKEN=$(curl -u admin:{S} https://x.example) ./run.sh")
+    assert scrub_text("TOKEN=$(echo sk-ant-substLEAK0123456789abcdef) ./run.sh") == "TOKEN=$(echo <redacted>) ./run.sh"
+    # One that does not close is not a pointer, and nothing expands one in an argument list.
+    assert "LEAK" not in scrub_text(f"TOKEN=$({S} ./run.sh")
+    assert scrub_args(["srv", "--token", "$(cat t)"]) == ["srv", "--token", "<redacted>"]
+    assert scrub_args(["srv", "API_KEY=$(cat t)"]) == ["srv", "API_KEY=<redacted>"]
+
+
+def test_a_redirect_is_not_a_value():
+    assert scrub_text("gh auth login --with-token < tok") == "gh auth login --with-token < tok"
+    assert scrub_text("srv --token | tee log") == "srv --token | tee log"
+    assert scrub_text(f"srv --token <<< {S}") == "srv --token <<< <redacted>"
+    assert scrub_args(["srv", "--token", "<"]) == ["srv", "--token", "<redacted>"]  # an argument list has no redirects
+
+
+def test_a_rule_keeps_its_closing_pattern():
+    assert scrub_rule(f"Bash(mysql -uroot -p{S}:*)") == "Bash(mysql -uroot -p<redacted>:*)"
+    assert scrub_rule(f"Bash(curl -u admin:{S}:*)") == "Bash(curl -u admin:<redacted>:*)"
+    assert scrub_rule(f"Bash(GH_TOKEN={S} gh api:*)") == "Bash(GH_TOKEN=<redacted> gh api:*)"
+    assert scrub_rule(f"Bash(export API_KEY={S}:*)") == "Bash(export API_KEY=<redacted>:*)"
+    assert rule_has_credential(f"Bash(mysql -uroot -p{S}:*)")
+
+
+# ---------------------------------------------------------------- time
+
+
+def test_time_grows_in_step_with_the_input():
+    # Eight times the words may take eight times as long, not sixty-four. The bound is loose
+    # so that a busy machine does not fail it, and still far from what a quadratic walk gives.
+    def seconds(text: str) -> float:
+        best = float("inf")
+        for _ in range(3):
+            start = time.perf_counter()
+            scrub_text(text)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    for unit in ("--password-stdin ", "TOKEN=$(a ", "auth:a:", "mysql -pa ; ", "x <<< "):
+        small, large = seconds(unit * 3_000), seconds(unit * 24_000)
+        assert large < small * 28 + 0.05, (unit, small, large)

@@ -7,12 +7,17 @@ Three questions are kept apart, because mixing them is how a secret gets printed
    to the end of the argument, whatever it looks like.
 2. Is the whole value a pointer to a secret kept elsewhere, in a form that cannot be
    mistaken for the secret: ${NAME}, ${env:NAME}, ${input:id}, {env:NAME}, $env:NAME,
-   op://...? Only then is it shown. $NAME and %NAME% are shown in shell text only (a hook
-   command, a permission rule), where a shell expands them. In an argument list nothing
-   expands them, so there they may be the value itself.
+   op://vault/item/field? Only then is it shown. $NAME, %NAME% and a command substitution
+   are shown in shell text only (a hook command, a permission rule), where a shell expands
+   them. In an argument list nothing expands them, so there they may be the value itself.
 3. Does it look like a real credential? Only that decides whether SH002 is raised. A
    placeholder, a short value, a file path or a name that is merely about a secret can stop
    the finding. It never brings a value back on screen.
+
+One place is less certain than the others: a name and a colon in one word, as in
+`auth:generate-keys` or `auth-service:v1.2.3`. That is a script, an image tag or a port far
+more often than a key and its value, so there the value is hidden only when it looks random,
+or when the name says password.
 
 There is also a floor. scrub_args() and scrub_url() existed before this module, and whatever
 those older versions kept out of their output, these keep out too, by construction: the old
@@ -26,6 +31,7 @@ is walked once, so hostile input costs linear time.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import lru_cache
@@ -264,8 +270,16 @@ _FOLDER_OR_HOST = re.compile(r"^[a-z0-9_.-]+(?:/[a-z0-9_.-]*)+$|^(?:[a-z0-9-]+\.
 
 
 def _dashes(text: str) -> str:
-    """Typographic dashes read as the ASCII one, so a flag cannot hide behind them."""
-    return "".join("-" if 0x2010 <= ord(ch) <= 0x2015 or ord(ch) == 0x2212 else ch for ch in text) if not text.isascii() else text
+    """Typographic dashes read as the ASCII one and accents are dropped, so a flag cannot hide behind them."""
+    if text.isascii():
+        return text
+    out = []
+    for ch in unicodedata.normalize("NFKD", text):
+        if 0x2010 <= ord(ch) <= 0x2015 or ord(ch) == 0x2212:
+            out.append("-")
+        elif not unicodedata.combining(ch):
+            out.append(ch)
+    return "".join(out)
 
 
 def _words(key: str) -> list[str]:
@@ -444,6 +458,32 @@ _SCHEMES = {"BEARER", "BASIC", "TOKEN", "DIGEST", "NEGOTIATE"}
 _NOT_A_VALUE = {"STDIN", "FILE", "FD", "ENV", "NAME"}
 _SHORT_SECRET_FLAGS = {"KEY", "PAT", "PASS", "PWD"}
 _MYSQL = ("mysql", "mysqldump", "mysqladmin", "mariadb")
+# After `name:` a value made of these characters may be a script name, an image tag or a port.
+_PLAIN_VALUE = re.compile(r"^[A-Za-z0-9._/@+:-]+$")
+_PROSE_WORD = re.compile(r"^[A-Za-z][a-z']{0,19}[.,;:!?]?$")
+
+# Where one command ends and the next begins, and the words that stand in front of a command.
+# The rules for one program (curl -u, mysql -p, sshpass -p) follow the program wherever it
+# stands in the line, and nothing else: in `find /var/lib/mysql -print` mysql is not a command.
+_SEPARATORS = frozenset({"&&", "||", ";", "|", "|&", "&", "--"})
+_OPERATORS = _SEPARATORS - {"--"} | {"<", ">", ">>", "<<", "<<<", "2>", "2>>", "&>", "2>&1"}
+_WRAPPERS: dict[str, frozenset[str]] = {  # each with its flags that take a value
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C"}),
+    "exec": frozenset({"-a"}),
+    "nice": frozenset({"-n"}),
+    "ionice": frozenset({"-c", "-n", "-p"}),
+    "xargs": frozenset({"-I", "-n", "-P", "-L", "-d", "-s", "-E"}),
+    "timeout": frozenset({"-s", "-k"}),
+    "watch": frozenset({"-n"}),
+    **{name: frozenset() for name in ("nohup", "time", "command", "builtin", "if", "then", "elif", "else", "while",
+                                      "until", "do", "!", "{", "(")},
+}
+_CONTAINER_TOOLS = ("docker", "podman", "nerdctl")  # docker [compose] exec [options] container command
+_EXEC_VALUE_FLAGS = frozenset({"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--detach-keys", "--index"})
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_CURL_CLUSTER = re.compile(r"^-[A-Za-z#]{1,8}u$")  # -sSu name:password
 
 
 @lru_cache(maxsize=4096)
@@ -451,6 +491,13 @@ def _secret_key(key: str) -> bool:
     """A key such as API_TOKEN, X-Api-Key or dbPassword: its value is a credential."""
     words = [w for w in _words(key) if w not in _AUTH_LOOKALIKES]
     return bool(words) and (_names_a_secret(words) or is_secret_env_name("_".join(words)) or words == ["PWD"])
+
+
+@lru_cache(maxsize=4096)
+def _password_key(key: str) -> bool:
+    """A key that names a password: its value is a secret however short and readable it is."""
+    words = _words(key)
+    return bool(words) and (any(p in w for w in words for p in _PASSWORD_WORDS) or words[-1] in ("PWD", "PASS"))
 
 
 @lru_cache(maxsize=4096)
@@ -465,8 +512,48 @@ def _secret_flag(word: str) -> bool:
     return _secret_key(flag) or words[-1] in _SHORT_SECRET_FLAGS
 
 
+@lru_cache(maxsize=4096)
+def _flag_about_a_secret(word: str) -> bool:
+    """Any flag with a secret in its name, --password-stdin and --with-token included."""
+    flag = _dashes(word)
+    return bool(_FLAG.match(flag)) and _names_a_secret(_words(flag))
+
+
 def _program(word: str) -> str:
     return re.split(r"[\\/]", word.strip("\"'"))[-1].lower().removesuffix(".exe")
+
+
+def _new_command(where: dict) -> None:
+    where.update(command=True, program="", wrapper=None, skip=0, exec=0, secret_flag=False)
+
+
+def _track(where: dict, word: str) -> None:
+    """Follow which program the words belong to: where["program"], empty until it is known."""
+    if len(word) > 1 and word.startswith(("$(", "`", "(")):
+        _new_command(where)  # echo $(mysql ...): a command starts inside the brackets
+    if where["skip"]:
+        where["skip"] -= 1
+    elif word in _SEPARATORS:
+        _new_command(where)
+    elif where["exec"]:
+        if where["exec"] == 1:
+            if word == "exec":
+                where["exec"] = 2
+            elif word != "compose" and not word.startswith("-"):
+                where["exec"] = 0  # docker run, docker build: no command of ours follows
+        elif word.startswith("-"):
+            where["skip"] = int(word in _EXEC_VALUE_FLAGS)
+        else:
+            _new_command(where)  # that was the container, and a command follows it
+    elif where["command"]:
+        if word.startswith("-"):
+            where["skip"] = int(bool(where["wrapper"]) and word in _WRAPPERS[where["wrapper"]])
+        elif not _ASSIGNMENT.match(word):  # NAME=value stands in front of a command
+            name = _program(word.lstrip("$(`"))
+            if name in _WRAPPERS:
+                where["wrapper"] = name
+            elif not (where["wrapper"] == "timeout" and name[:1].isdigit()):  # timeout 5 curl ...
+                where.update(command=False, program=name, wrapper=None, exec=int(name in _CONTAINER_TOOLS))
 
 
 def _closing_quote(text: str, start: int) -> int:
@@ -517,26 +604,46 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         return word, False  # too short for a token, and no key in front of a value
     if SECRET_VALUE.match(word):
         return REDACTED, True
+    probe = word
+    if not word.isascii():
+        probe = _dashes(word)  # tökén=... is read as token=...
+        if len(probe) != len(word):
+            probe = word
     scheme = _SCHEME.search(word) if "://" in word else None
-    for run in _KEY_RUN.finditer(word):
+    readable_tail = False
+    for run in _KEY_RUN.finditer(probe):
         if scheme and run.start() >= scheme.start():
             break  # inside a URL the colons belong to it: auth.example.com:8443
         end = run.end()
-        if end < len(word) and word[end] in "\"'":
+        quoted = end < len(word) and word[end] in "\"'"
+        if quoted:
             end += 1  # "password":"..."
         if end >= len(word) or word[end] not in "=:" or word.startswith(("::", "://"), end):
             continue
         key = run.group(0)
-        if not _secret_key(key):
+        if not (_secret_key(key) or (key.startswith("-") and _secret_flag(key))):  # --key=... as --key ...
             continue
+        if readable_tail and word[end] == ":" and not _password_key(key):
+            continue  # part of a value already found readable
         value = word[end + 1:]
         if not value:
-            # "Authorization:" opening a header hides the rest of it. "--token=" hides the next word.
-            state["after"] = "rest" if word[end] == ":" and state["first"] else ("next" if word[end] == "=" else None)
+            # "Authorization:" opening a header hides the rest of it. Later in a line only a scheme
+            # word after it, such as Bearer, says a credential follows. "--token=" hides the next word.
+            state["after"] = "next" if word[end] == "=" else ("rest" if state["first"] else "scheme")
             state["key"] = key
             return word, False
         if _may_show(value, state["shell"]) or (_words(key) == ["PWD"] and _FILE_PATH.match(_bare(value))):  # PWD=/srv/app is a folder
             return word, False
+        if word[end] == ":":
+            if len(value) < 12 and _bare(value).upper() in _SCHEMES:  # Authorization:Bearer, and the credential after it
+                state["after"], state["key"] = ("rest" if state["first"] else "next"), key
+                return word, False
+            # A name with a colon is not always a key: npm run auth:generate-keys, an image tag
+            # auth-service:v1.2.3, host:port, plugin:skill. Only a value that looks random is one.
+            if not quoted and not _password_key(key) and _PLAIN_VALUE.match(value) and _readable(value):
+                readable_tail = True
+                continue
+        state["value_at"] = end + 1
         return word[:end + 1] + REDACTED, looks_like_inline_secret(key, _bare(value))
     if scheme:
         url, found = _scrub_url(word[scheme.start():], text=True)
@@ -545,21 +652,92 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
     return out, bool(hits)
 
 
-def _scrub_sequence(words: list[str], depth: int, shell: bool) -> tuple[list[str | None], bool]:
+def _substitution(words: list[str], gaps: list[str] | None, i: int, at: int, depth: int, state: dict) -> tuple[int, str, bool] | None:
+    """A value that is a command substitution, $(...) or backticks, ending where its word ends.
+
+    It says where the secret comes from, so it is shown whole, over as many words as it
+    runs, with the command inside it scrubbed like any other. Returns the index of its last
+    word, the text to show and whether a credential was found in it. None when the value is
+    something else; after one that does not close no other is tried, to keep the walk linear.
+    """
+    first = words[i][at:]
+    quote = '"' if first.startswith('"') else ""
+    body = first[len(quote):]
+    opener = "$(" if body.startswith("$(") else "`" if body.startswith("`") else ""
+    if not opener or gaps is None or depth >= 4 or state["stuck"]:
+        return None
+    closer = ")" if opener == "$(" else "`"
+    pieces: list[str] = []
+    text, k, level = body[len(opener):], i, 1
+    while True:
+        end = -1
+        if closer == "`":
+            end = text.find("`")
+        else:
+            for j, ch in enumerate(text):
+                level += (ch == "(") - (ch == ")")
+                if level == 0:
+                    end = j
+                    break
+        if end >= 0:
+            after = text[end + 1:]
+            if after not in (quote, quote + ";"):
+                break
+            pieces.append(text[:end])
+            shown, hit = _scrub_level("".join(pieces), depth + 1, True)
+            return k, quote + opener + shown + closer + after, hit
+        k += 1
+        if quote or k >= len(words):
+            break
+        pieces += [text, gaps[k]]
+        text = words[k]
+    state["stuck"] = True
+    return None
+
+
+def _prose(key: str, rest: list[str]) -> bool:
+    """`password: do not log it anywhere` is a sentence, not a header with its value."""
+    return (
+        key.isalpha() and key.islower() and key != "cookie" and not key.startswith("authoriz")
+        and len(rest) >= 3 and rest[0].upper() not in _SCHEMES and all(_PROSE_WORD.match(w) for w in rest)
+    )
+
+
+def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] | None = None) -> tuple[list[str | None], bool]:
     """Hide credentials in a run of words: arguments, or the words of one command line.
 
-    Returns the words to print (None for one that is dropped) and whether a credential was
-    certain.
+    `gaps` is the white space in front of each word, when the words come from text. Returns
+    the words to print (None for one that is dropped) and whether a credential was certain.
     """
     out: list[str | None] = []
     found = False
-    state = {"after": None, "key": "", "first": True, "shell": shell, "program": _program(words[0]) if words else ""}
+    state = {"after": None, "key": "", "first": True, "shell": shell, "value_at": None, "stuck": False}
+    where: dict = {}
+    _new_command(where)
     login_seen = False
     i = 0
     while i < len(words):
         word = words[i]
         after, key = state["after"], state["key"]
         state["after"] = None
+        if gaps is not None and i and "\n" in gaps[i] and not words[i - 1].endswith("\\"):
+            _new_command(where)  # a new line is a new command
+        if after == "rest" and _prose(key, words[i:]):
+            after = None
+        if after == "scheme":
+            # `--header Authorization: Bearer VALUE` as separate words, or with "Bearer VALUE" as one.
+            scheme, space, value = word.partition(" ")
+            if scheme.upper() in _SCHEMES and (value.strip() or (not space and i + 1 < len(words))):
+                if space:
+                    out.append(scheme + " " + REDACTED)
+                    found = found or (not is_reference(value) and not _PLACEHOLDER.match(value.strip()) and len(value.strip()) >= 8)
+                else:
+                    out.append(word)
+                    state["after"], state["key"] = "next", key
+                state["first"] = False
+                i += 1
+                continue
+            after = None
         if after == "rest":
             # A header: keep a scheme word such as Bearer, hide everything after it.
             rest = words[i:]
@@ -577,6 +755,17 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool) -> tuple[list[str
         if after in ("next", "userpass"):
             if _may_show(word, shell):
                 out.append(word)
+            elif shell and after == "next" and word in _OPERATORS:
+                # A redirect or the end of the command, not a value: gh auth login --with-token < file
+                out.append(word)
+                _track(where, word)
+                if word == "<<<":
+                    state["after"], state["key"] = "next", key  # but a here-string is the value itself
+            elif shell and after == "next" and (span := _substitution(words, gaps, i, 0, depth, state)):
+                out.append(span[1])  # --token $(cat file)
+                out += [None] * (span[0] - i)
+                found = found or span[2]
+                i = span[0]
             elif after == "userpass" and ":" in word:
                 out.append(word.split(":", 1)[0] + ":" + REDACTED)  # curl -u name:password
                 found = True
@@ -589,43 +778,80 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool) -> tuple[list[str
             else:
                 out.append(REDACTED)
                 found = found or looks_like_inline_secret(key, _bare(word))
-        elif state["program"] in _MYSQL and word.startswith("-p") and not word.startswith("--") and len(word) > 2:
-            out.append("-p" + REDACTED)  # mysql -pPASSWORD, with no space
-            found = True
-        elif _secret_flag(word):
-            out.append(word)
-            state["after"], state["key"] = "next", word
-        elif state["program"] == "curl" and word in ("-u", "--user"):
-            out.append(word)
-            state["after"] = "userpass"
-        elif state["program"] == "sshpass" and word == "-p":
-            out.append(word)
-            state["after"], state["key"] = "next", "password"
-        elif login_seen and word.lower() in ("password", "passwd"):
-            out.append(word)  # netrc: machine H login U password P
-            state["after"], state["key"] = "next", "password"
-        elif depth < 4 and len(word) >= 2 and word[0] in "\"'" and _closing_quote(word, 0) == len(word) - 1:
-            # A quoted stretch is one argument: a header, or a command line handed to a shell.
-            inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
-            out.append(word[0] + inner + word[0])
-            found = found or hit
-        elif depth < 4 and not _SCHEME.match(word) and len(_split(word)) > 3:
-            # An argument that is itself several words: `sh -c "..."`, "Authorization: Bearer x".
-            inner, hit = _scrub_argument(word, depth + 1, shell)
-            out.append(inner)
-            found = found or hit
         else:
-            scrubbed, hit = _scrub_word(word, state)
-            out.append(scrubbed)
-            found = found or hit
+            _track(where, word)
+            program = where["program"]
+            if word.startswith("-") and not where["secret_flag"] and _flag_about_a_secret(word):
+                where["secret_flag"] = True
+            if (program in _MYSQL or program == "sshpass") and word.startswith("-p") and not word.startswith("--") and len(word) > 2:
+                out.append("-p" + REDACTED)  # mysql -pPASSWORD, with no space
+                found = True
+            elif program == "curl" and len(word) > 2 and (word.startswith("--user=") or (word.startswith("-u") and not word.startswith("--"))):
+                flag = "--user=" if word.startswith("--") else "-u"  # curl -uname:password
+                name, colon, _ = word[len(flag):].partition(":")
+                if _may_show(word[len(flag):], shell):
+                    out.append(word)
+                else:
+                    out.append(flag + (name + ":" if colon else "") + REDACTED)
+                    found = found or bool(colon)
+            elif program == "curl" and (word in ("-u", "--user") or _CURL_CLUSTER.match(word)):
+                out.append(word)
+                state["after"] = "userpass"
+            elif program == "sshpass" and word == "-p":
+                out.append(word)
+                state["after"], state["key"] = "next", "password"
+            elif word.startswith("<<<") and where["secret_flag"]:
+                # docker login --password-stdin <<< VALUE: the here-string is what the flag reads.
+                value = word[3:]
+                if not value:
+                    out.append(word)
+                    state["after"], state["key"] = "next", "password"
+                elif _may_show(value, shell):
+                    out.append(word)
+                else:
+                    out.append("<<<" + REDACTED)
+                    found = found or (not is_reference(_bare(value)) and len(_bare(value)) >= 8)
+            elif _secret_flag(word):
+                out.append(word)
+                state["after"], state["key"] = "next", word
+            elif login_seen and word.lower() in ("password", "passwd"):
+                out.append(word)  # netrc: machine H login U password P
+                state["after"], state["key"] = "next", "password"
+            elif depth < 4 and len(word) >= 2 and word[0] in "\"'" and _closing_quote(word, 0) == len(word) - 1:
+                # A quoted stretch is one argument: a header, or a command line handed to a shell.
+                inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
+                out.append(word[0] + inner + word[0])
+                found = found or hit
+            elif depth < 4 and not _SCHEME.match(word) and len(_split(word)) > 3:
+                # An argument that is itself several words: `sh -c "..."`, "Authorization: Bearer x".
+                inner, hit = _scrub_argument(word, depth + 1, shell)
+                out.append(inner)
+                found = found or hit
+            else:
+                state["value_at"] = None
+                scrubbed, hit = _scrub_word(word, state)
+                at = state["value_at"]
+                span = _substitution(words, gaps, i, at, depth, state) if shell and at is not None else None
+                if span:  # TOKEN=$(cat file) ./run.sh
+                    scrubbed, hit = word[:at] + span[1], span[2]
+                out.append(scrubbed)
+                found = found or hit
+                if span:
+                    out += [None] * (span[0] - i)
+                    i = span[0]
         login_seen = login_seen or word.lower() in ("login", "machine")
+        if words[i].endswith(";") and not words[i].endswith("\\;"):
+            _new_command(where)  # cd /srv; curl ...
         state["first"] = False
         i += 1
 
-    # echo SECRET | docker login --password-stdin: the secret is what echo prints.
+    # echo SECRET | docker login --password-stdin: the secret is what echo prints. The same for
+    # a flag such as --with-token, which reads it from standard input too.
+    pipe = -1
     for at, word in enumerate(words):
-        if word.lower().endswith("stdin") and _FLAG.match(_dashes(word)) and _names_a_secret(_words(word)) and "|" in words[:at]:
-            pipe = max(k for k in range(at) if words[k] == "|")
+        if word == "|":
+            pipe = at
+        elif pipe >= 0 and (word.lower().endswith("stdin") or word.startswith("--with-")) and _flag_about_a_secret(word):
             start = max((k for k in range(pipe) if words[k] in ("echo", "printf")), default=-1)
             for k in range(start + 1, pipe) if start >= 0 else ():
                 if not words[k].startswith("-") and not _may_show(words[k], shell) and out[k] is not None:
@@ -638,18 +864,23 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool) -> tuple[list[str
 def _scrub_argument(text: str, depth: int, shell: bool) -> tuple[str, bool]:
     """One argument made of several words. `API_KEY=value with spaces` is hidden to its end."""
     key = _KEY_RUN.match(text)
-    if key and text.startswith("=", key.end()) and _secret_key(key.group(0)):
+    named = bool(key) and _secret_key(key.group(0))
+    flag = bool(key) and not named and key.group(0).startswith("-") and _secret_flag(key.group(0))  # --key=value with spaces
+    if key and text.startswith("=", key.end()) and (named or flag):
         value = text[key.end() + 1:]
         if not value or _may_show(value, shell):
             return text, False
-        return text[:key.end() + 1] + REDACTED, looks_like_inline_secret(key.group(0), _bare(value))
+        found = looks_like_inline_secret(key.group(0), _bare(value))
+        if flag and not found and depth < 4:
+            found = _scrub_level(value, depth + 1, shell)[1]  # --pass="Authorization: Bearer ..."
+        return text[:key.end() + 1] + REDACTED, found
     return _scrub_level(text, depth, shell)
 
 
 def _scrub_level(text: str, depth: int, shell: bool) -> tuple[str, bool]:
     """Hide credentials in free text: a hook command, a whole command line, a header."""
     parts = _split(text)
-    words, found = _scrub_sequence(parts[1::2], depth, shell)
+    words, found = _scrub_sequence(parts[1::2], depth, shell, parts[0::2])
     out: list[str] = []
     for space, word in zip(parts[0::2], words):
         if word is not None:
@@ -663,8 +894,8 @@ def scrub_text(text: str) -> str:
     """Hide secrets in shell text: a hook command, the command inside a permission rule.
 
     Shown in a credential's place here, and only here: $NAME and %NAME%, which a shell
-    expands, a `*` pattern, and the word after a flag that takes no credential, such as
-    --password-stdin or --token-file.
+    expands, a command substitution, a `*` pattern, and the word after a flag that takes no
+    credential, such as --password-stdin or --token-file.
     """
     return _scrub_level(text, 0, shell=True)[0]
 
@@ -676,19 +907,25 @@ def text_has_credential(text: str) -> bool:
 _RULE = re.compile(r"^(\s*[A-Za-z_][A-Za-z0-9_]*\s*\()(.*)(\)\s*)$", re.DOTALL)
 
 
+def _rule_parts(rule: str) -> tuple[str, str, str]:
+    """What stands before, inside and after the brackets. A closing `:*` is the rule's own pattern."""
+    m = _RULE.match(rule)
+    head, body, tail = m.groups() if m else ("", rule, "")
+    return (head, body[:-2], ":*" + tail) if body.endswith(":*") else (head, body, tail)
+
+
 def scrub_rule(rule: str) -> str:
     """A permission rule such as Bash(curl -H "Authorization: Bearer ..." *) with secrets hidden.
 
     The command inside the brackets is scrubbed and the brackets are put back, so the rule
-    keeps its shape. A `*` is a pattern, not a value, and stays.
+    keeps its shape. A `*` is a pattern, not a value, and stays, as does a closing `:*`.
     """
-    m = _RULE.match(rule)
-    return m.group(1) + scrub_text(m.group(2)) + m.group(3) if m else scrub_text(rule)
+    head, body, tail = _rule_parts(rule)
+    return head + scrub_text(body) + tail
 
 
 def rule_has_credential(rule: str) -> bool:
-    m = _RULE.match(rule)
-    return text_has_credential(m.group(2) if m else rule)
+    return text_has_credential(_rule_parts(rule)[1])
 
 
 # ---------------------------------------------------------------- the floor: what the old code hid
