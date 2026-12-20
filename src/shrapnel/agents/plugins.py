@@ -20,8 +20,7 @@ AGENT = "Claude Code"
 
 
 def _plugins_root(ctx: ScanContext) -> Path:
-    env = ctx.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
-    return Path(env) if env else ctx.claude_dir() / "plugins"
+    return ctx.location("CLAUDE_CODE_PLUGIN_CACHE_DIR") or ctx.claude_dir() / "plugins"
 
 
 def _enabled(layers: dict[str, dict]) -> dict[str, bool]:

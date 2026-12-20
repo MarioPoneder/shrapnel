@@ -46,30 +46,30 @@ def _other_locations(ctx: ScanContext) -> list[tuple[Path, str, str | None]]:
 
     HOME_FILES holds the Linux and macOS defaults. On Windows gcloud and the GitHub CLI keep
     their files under %APPDATA%, and each tool below can be pointed elsewhere by a variable.
+    A variable only ever adds a place to look: the default places are checked as well, since
+    a tool started without the variable still uses them.
     """
     env = ctx.env
     out: list[tuple[Path, str, str | None]] = []
     if env("AWS_SHARED_CREDENTIALS_FILE"):
         out.append((Path(env("AWS_SHARED_CREDENTIALS_FILE")), "AWS access keys", None))
-    gcloud = Path(env("CLOUDSDK_CONFIG")) if env("CLOUDSDK_CONFIG") else ctx.app_data("gcloud") if ctx.windows else None
-    if gcloud:
-        out.append((gcloud / "application_default_credentials.json", "Google Cloud credentials", None))
-        out.append((gcloud / "credentials.db", "Google Cloud credentials", None))
-    if env("GH_CONFIG_DIR"):
-        gh = Path(env("GH_CONFIG_DIR"))
-    elif env("XDG_CONFIG_HOME"):
-        gh = Path(env("XDG_CONFIG_HOME")) / "gh"
-    else:
-        gh = ctx.app_data("GitHub CLI") if ctx.windows else None
-    if gh:
-        out.append((gh / "hosts.yml", "GitHub CLI token", "oauth_token"))
+    gcloud = [Path(env("CLOUDSDK_CONFIG"))] if env("CLOUDSDK_CONFIG") else []
+    gcloud += ctx.app_data("gcloud") if ctx.windows else []
+    for folder in gcloud:
+        out.append((folder / "application_default_credentials.json", "Google Cloud credentials", None))
+        out.append((folder / "credentials.db", "Google Cloud credentials", None))
+    gh = [Path(env("GH_CONFIG_DIR"))] if env("GH_CONFIG_DIR") else []
+    gh += [Path(env("XDG_CONFIG_HOME")) / "gh"] if env("XDG_CONFIG_HOME") else []
+    gh += ctx.app_data("GitHub CLI") if ctx.windows else []
+    for folder in gh:
+        out.append((folder / "hosts.yml", "GitHub CLI token", "oauth_token"))
     for part in env("KUBECONFIG").split(";" if ctx.windows else ":"):
         if part:
             out.append((Path(part), "Kubernetes cluster access", None))
     if env("DOCKER_CONFIG"):
         out.append((Path(env("DOCKER_CONFIG")) / "config.json", "Docker registry login", '"auth"'))
-    if env("CLAUDE_CONFIG_DIR"):
-        out.append((ctx.claude_dir() / ".credentials.json", "Claude Code login", None))
+    for folder in ctx.claude_dirs():
+        out.append((folder / ".credentials.json", "Claude Code login", None))
     if env("CODEX_HOME"):
         out.append((Path(env("CODEX_HOME")) / "auth.json", "Codex login", None))
     return out

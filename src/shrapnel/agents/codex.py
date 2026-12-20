@@ -23,15 +23,26 @@ from ..util import (
     url_has_credential,
 )
 
+from ..readings import scan_all
+
 AGENT = "Codex"
 
 
 def _codex_home(ctx: ScanContext) -> Path:
-    env = ctx.environ.get("CODEX_HOME")
-    return Path(env) if env else ctx.home / ".codex"
+    return ctx.location("CODEX_HOME") or ctx.home / ".codex"
 
 
 def scan(ctx: ScanContext) -> AgentProfile | None:
+    """Scan Codex. With CODEX_HOME set, ~/.codex is scanned as well; see readings.scan_all()."""
+    default = ctx.home / ".codex"
+    switches = [("CODEX_HOME", "without CODEX_HOME")] if ctx.moved("CODEX_HOME", default) else []
+    profile = scan_all(ctx, switches, _scan_once)
+    if profile is not None:
+        ctx.report_override(AGENT, "CODEX_HOME", default, "its config")
+    return profile
+
+
+def _scan_once(ctx: ScanContext) -> AgentProfile | None:
     home = _codex_home(ctx)
     user_path = home / "config.toml"
     layers: list[tuple[str, Path, dict]] = []

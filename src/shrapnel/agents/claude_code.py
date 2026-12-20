@@ -13,10 +13,13 @@ from ..context import ScanContext
 from ..model import AgentProfile, Hook, Severity
 from ..util import hook_command, read_json, rule_has_credential, scrub_rule
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
+from ..readings import scan_all
 from . import plugins
 from .mcp_json import parse_servers
 
 AGENT = "Claude Code"
+# The switch that leaves the cached server-managed settings out of a pass.
+REMOTE = "remote-settings.json"
 
 # Bash rules that let the agent run arbitrary code or reach the network.
 _RISKY_BASH = re.compile(
@@ -49,6 +52,50 @@ def _settings_files(ctx: ScanContext) -> list[tuple[str, Path]]:
 
 
 def scan(ctx: ScanContext) -> AgentProfile | None:
+    """Scan Claude Code under every reading of where its files are; see readings.scan_all().
+
+    CLAUDE_CONFIG_DIR and CLAUDE_CODE_PLUGIN_CACHE_DIR are set in this shell, and Claude Code
+    started elsewhere may not have them, so the default folders are scanned as well. The
+    cache of server-managed settings is a file the user can write, so what it says is added
+    to what the managed files say and never taken in their place. On Windows a Program Files
+    folder named by the environment is read next to the one Windows records.
+    """
+    default = ctx.home / ".claude"
+    switches: list[tuple[str, str]] = []
+    if ctx.moved("CLAUDE_CONFIG_DIR", default):
+        switches.append(("CLAUDE_CONFIG_DIR", "without CLAUDE_CONFIG_DIR"))
+    plugin_dirs = {d / "plugins" for d in ctx.claude_dirs()}
+    if ctx.env("CLAUDE_CODE_PLUGIN_CACHE_DIR") and Path(ctx.env("CLAUDE_CODE_PLUGIN_CACHE_DIR")) not in plugin_dirs:
+        switches.append(("CLAUDE_CODE_PLUGIN_CACHE_DIR", "without CLAUDE_CODE_PLUGIN_CACHE_DIR"))
+    if any(_exists(d / "remote-settings.json") for d in ctx.claude_dirs()):
+        switches.append((REMOTE, "without the cached server-managed settings"))
+    if ctx.windows and ctx.program_files()[1] is not None:
+        switches.append(("ProgramFiles", "with managed settings from the Program Files folder Windows records"))
+    profile = scan_all(ctx, switches, _scan_once)
+    if profile is None:
+        return None
+    ctx.report_override(AGENT, "CLAUDE_CONFIG_DIR", default, "its settings")
+    if ("CLAUDE_CODE_PLUGIN_CACHE_DIR", "without CLAUDE_CODE_PLUGIN_CACHE_DIR") in switches:
+        ctx.report_override(AGENT, "CLAUDE_CODE_PLUGIN_CACHE_DIR", ctx.claude_dir() / "plugins", "its plugins")
+    if ctx.windows and ctx.program_files()[1] is not None:
+        profile.notes.append(
+            f"%ProgramFiles% names '{ctx.show(ctx.program_files()[1])}', not the folder Windows records "
+            f"('{ctx.show(ctx.program_files()[0])}'): managed settings were read from both, and the findings of both are reported")
+    elif ctx.program_files_from_env_only():
+        profile.notes.append(
+            f"managed settings were looked for under '{ctx.show(ctx.program_files()[0])}', which is taken from the "
+            "ProgramFiles environment variable: shrapnel is not running on Windows and cannot ask it for the real folder")
+    return profile
+
+
+def _exists(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _scan_once(ctx: ScanContext) -> AgentProfile | None:
     profile = AgentProfile(agent=AGENT)
     layers: dict[str, dict] = {}
     for scope, path in _settings_files(ctx):
@@ -60,9 +107,11 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
 
     # Server-managed settings outrank the files above. Claude Code keeps the last copy it
     # fetched here, and by default uses the highest-ranked source that sets anything.
+    # The cache is a file in the user's own folder, so anything able to write there can
+    # forge it. scan() therefore also reads the files without it and reports both results.
     remote_path = ctx.claude_dir() / "remote-settings.json"
     remote = read_json(remote_path)
-    if remote:
+    if remote and REMOTE not in ctx.ignored:
         layers["managed"] = remote
         profile.config_files.append(ctx.show(remote_path))
         profile.notes.append("server-managed settings read from the local cache; they replace managed-settings files")

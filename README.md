@@ -118,6 +118,7 @@ A config file that cannot be parsed is never read as "nothing to see". The first
 | SH013 | The same, but each call asks you first. The prompt is the only check |
 | SH014 | An enabled plugin runs hook commands |
 | SH015 | A config file exists but could not be read or parsed, so the report is incomplete |
+| SH016 | A note, not a risk: an environment variable such as `CLAUDE_CONFIG_DIR` moves an agent's files, so the folder it names and the default folder were both scanned |
 
 Severity rises when an agent can act without asking, because then an injected instruction needs no help from you.
 
@@ -158,7 +159,7 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 
 ## What it reads
 
-Files are looked for where each platform puts them. Claude Code managed settings are read from `/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on Linux and `C:\Program Files\ClaudeCode` on Windows, with the drop-in files in `managed-settings.d/`, and from Claude Code's cached copy of server-managed settings (`remote-settings.json`), which replaces them when it sets anything. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move the per-user files, and shrapnel follows them. With `--home` the scan stays inside the folder given: these variables, `%APPDATA%` and the ones below describe your own files and are then ignored. Credential files are also looked for under `%APPDATA%` on Windows (gcloud, GitHub CLI) and where `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `KUBECONFIG` and `DOCKER_CONFIG` point.
+Files are looked for where each platform puts them. Claude Code managed settings are read from `/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on Linux and `C:\Program Files\ClaudeCode` on Windows, with the drop-in files in `managed-settings.d/`, and from Claude Code's cached copy of server-managed settings (`remote-settings.json`), which replaces them when it sets anything. That cache is a file in your own folder that any program running as you can write, so shrapnel reads the settings both with and without it and reports the findings of both: the cache can add a finding, never remove one. `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_PLUGIN_CACHE_DIR` and `CODEX_HOME` move the per-user files. They are set in the shell shrapnel runs in, and an agent started elsewhere may not have them, so shrapnel scans the folder they name and the default folder, reports the findings of both, and says so in an SH016 note. On Windows the Program Files folder is the one Windows records, not the one `%ProgramFiles%` names; if the two differ both are read. With `--home` the scan stays inside the folder given: these variables, `%APPDATA%` and the ones below describe your own files and are then ignored. Credential files are also looked for under `%APPDATA%` on Windows (gcloud, GitHub CLI) and where `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `KUBECONFIG` and `DOCKER_CONFIG` point.
 
 | Agent | Files | Coverage |
 | --- | --- | --- |

@@ -16,4 +16,5 @@ RULES: dict[str, str] = {
     "SH013": "MCP server lets the agent send, pay, delete or change code after asking",
     "SH014": "Plugin runs hook commands",
     "SH015": "Config file could not be read, so the report is incomplete",
+    "SH016": "Environment variable moves an agent's config, so two places were scanned",
 }
