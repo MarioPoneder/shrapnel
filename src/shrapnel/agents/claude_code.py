@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from ..context import ScanContext
+from ..reading import list_dir
 from ..model import AgentProfile, Hook, Severity
 from ..util import hook_command, read_json, rule_has_credential, scrub_rule
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
@@ -35,12 +36,10 @@ def _settings_files(ctx: ScanContext) -> list[tuple[str, Path]]:
         # managed-settings.json first, then each drop-in in alphabetical order. Hidden files
         # and files that do not end in .json are ignored.
         files.append(("managed", d / "managed-settings.json"))
-        try:
-            drop_ins = sorted(p for p in (d / "managed-settings.d").iterdir()
-                              if p.suffix == ".json" and not p.name.startswith("."))
-        except OSError:
-            drop_ins = []
-        files += [("managed", p) for p in drop_ins]
+        # list_dir() records a folder that is there but cannot be listed, so a policy that
+        # shrapnel may not read is reported instead of taken for no policy.
+        files += [("managed", p) for p in list_dir(d / "managed-settings.d")
+                  if p.suffix == ".json" and not p.name.startswith(".")]
     user = ctx.claude_dir() / "settings.json"
     files.append(("user", user))
     if ctx.project:
