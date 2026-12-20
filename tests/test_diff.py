@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from shrapnel import __version__
 from shrapnel.context import ScanContext
 from shrapnel.report import diff
 from shrapnel.scan import run
@@ -49,7 +50,7 @@ def test_reports_from_another_version_or_with_missing_fields(tmp_path):
         {"rule": "SH999", "severity": "catastrophic", "title": "unknown rule and severity"}, "junk", 7],
         "agents": [{"agent": "Claude Code", "mcp_servers": [{"name": "a"}, "junk"]}, "junk", {"mcp_servers": "none"}]}
     text = diff(old, new)
-    assert "different shrapnel versions (0.1.0 and 0.3.0)" in text
+    assert f"different shrapnel versions (0.1.0 and {__version__})" in text
     assert "## Resolved findings (2)" in text and "**NONE** SH001" in text and "**CATASTROPHIC** SH999" in text
     empty = {"findings": [], "agents": []}
     assert diff(empty, empty).startswith("# Blast radius changes: None to None")

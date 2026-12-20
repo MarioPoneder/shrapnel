@@ -41,7 +41,7 @@ Don't panic. Most of what it finds is one settings change away from fixed, and `
 The default output, from the test fixture in `tests/test_scan.py`:
 
 ```text
-shrapnel 0.3.0 in my-project: 2 critical, 5 high, 7 medium, 2 low
+shrapnel 0.4.0 in my-project: 2 critical, 5 high, 7 medium, 2 low
 
 Claude Code  acts without asking · no sandbox · network open · 2 MCP servers (2 auto-approved)
   CRITICAL  Default mode is bypassPermissions
