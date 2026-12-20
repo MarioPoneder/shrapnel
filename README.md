@@ -164,7 +164,7 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 | Codex | `$CODEX_HOME/config.toml`, `.codex/config.toml`, `$CODEX_HOME/plugins/cache/` | Approval policy, sandbox mode or permission profile, writable roots, network, hooks, MCP servers and tool approval modes, and plugins with the MCP servers and hooks they add, including per-plugin server settings |
 | Cursor | `~/.cursor/mcp.json`, `.cursor/mcp.json`, `~/.cursor/cli-config.json` | MCP servers and Cursor CLI allow rules. Editor auto-run settings are not read yet |
 | Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | MCP servers, `trust`, auto-accept and sandbox flags |
-| VS Code | `.vscode/mcp.json` | MCP servers only |
+| VS Code | `.vscode/mcp.json`, and the user-level `mcp.json` of each profile (`AppData\Roaming\Code\User` under the home folder on Windows, `~/Library/Application Support/Code/User` on macOS, `~/.config/Code/User` on Linux, also for VS Code Insiders) | MCP servers only |
 
 Config formats follow each vendor's documentation as of December 2026. Agents change their formats often. If shrapnel misreads your setup, please open an issue.
 
