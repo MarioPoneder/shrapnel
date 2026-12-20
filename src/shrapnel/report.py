@@ -1,15 +1,28 @@
-"""Render a report as Markdown, and compare two JSON reports."""
+"""Render a report as text or Markdown, and compare two JSON reports.
+
+Much of what a report shows was written by whoever wrote the config files: server names,
+commands, hook commands, allow rules. Every line passes through safe.visible(), and every
+value placed in Markdown through safe.prose() or safe.code().
+"""
 
 from __future__ import annotations
 
 from .model import Report, Severity
 from .rules import RULES
+from .safe import code, prose, visible
 
 ICON = {"critical": "CRITICAL", "high": "HIGH", "medium": "MEDIUM", "low": "LOW", "info": "INFO"}
 
 
 def _cell(text: object) -> str:
-    return str(text).replace("|", "\\|").replace("\n", " ")
+    """Prose in a table cell."""
+    return prose(text).replace("|", "\\|")
+
+
+def _lines() -> tuple[list[str], object]:
+    """A list of output lines and the function that adds one. Nothing hidden gets past it."""
+    out: list[str] = []
+    return out, lambda line: out.append(visible(line))
 
 
 def _counts(report: Report) -> dict[str, int]:
@@ -74,44 +87,43 @@ def _can_do(server) -> str:
 
 def render_text(report: Report, top: int = 3) -> str:
     """Short summary: one block per agent with its worst findings."""
-    out: list[str] = []
+    out, w = _lines()
     counts = _counts(report)
     summary = (", ".join(f"{n} {s}" for s, n in counts.items() if n) or "no findings") + _incomplete(report, ". ")
     where = f" in {report.project}" if report.project else ""
-    out.append(f"shrapnel {report.tool_version}{where}: {summary}")
-    out.append("")
+    w(f"shrapnel {report.tool_version}{where}: {summary}")
+    w("")
     if not report.agents:
-        out.append("No supported coding agents were found.")
+        w("No supported coding agents were found.")
         return "\n".join(out) + "\n"
 
     width = max(len(a.agent) for a in report.agents)
     for a in report.agents:
         tags = _agent_tags(report, a)
-        out.append(f"{a.agent.ljust(width)}  {' · '.join(tags) if tags else 'nothing notable'}")
+        w(f"{a.agent.ljust(width)}  {' · '.join(tags) if tags else 'nothing notable'}")
         mine = [f for f in report.findings if f.agent == a.agent and f.rule not in CROSS_AGENT_RULES]
         for f in mine[:top]:
-            out.append(f"  {f.severity.value.upper():<8}  {f.title}")
+            w(f"  {f.severity.value.upper():<8}  {f.title}")
         if len(mine) > top:
-            out.append(f"  ... {len(mine) - top} more")
-        out.append("")
+            w(f"  ... {len(mine) - top} more")
+        w("")
 
     shared = [f for f in report.findings if f.rule in CROSS_AGENT_RULES]
     for f in shared:
-        out.append(f"{f.severity.value.upper():<8}  {f.title}")
+        w(f"{f.severity.value.upper():<8}  {f.title}")
     if shared:
-        out.append("")
-    out.append("Run with --verbose for details, fixes and every MCP server, hook and credential file.")
+        w("")
+    w("Run with --verbose for details, fixes and every MCP server, hook and credential file.")
     return "\n".join(out) + "\n"
 
 
 def render_markdown(report: Report) -> str:
-    out: list[str] = []
-    w = out.append
+    out, w = _lines()
     counts = _counts(report)
     w("# Agent blast radius report")
     w("")
     w(f"Generated {report.generated_at} by shrapnel {report.tool_version} on {report.host}"
-      + (f", project `{report.project}`." if report.project else ", no project given."))
+      + (f", project {code(report.project)}." if report.project else ", no project given."))
     w("")
     if not report.agents:
         w("No supported coding agents were found.")
@@ -141,13 +153,13 @@ def render_markdown(report: Report) -> str:
     if not report.findings:
         w("No findings.")
     for f in report.findings:
-        w(f"### {ICON[f.severity.value]} {f.rule}: {f.title}")
+        w(f"### {ICON[f.severity.value]} {f.rule}: {prose(f.title)}")
         w("")
-        w(f"{f.detail}")
+        w(prose(f.detail))
         w("")
-        meta = f"Agent: {f.agent}."
+        meta = f"Agent: {prose(f.agent)}."
         if f.source:
-            meta += f" Source: `{f.source}`."
+            meta += f" Source: {code(f.source)}."
         w(f"_{meta} Rule: {RULES.get(f.rule, '')}._")
         w("")
 
@@ -159,7 +171,7 @@ def render_markdown(report: Report) -> str:
         w("| --- | --- | --- | --- | --- | --- | --- |")
         for s in servers:
             w(f"| {_cell(s.agent)} | {_cell(s.name)} | {_cell(s.scope)} | {'yes' if s.enabled else 'no'} | "
-              f"`{_cell(s.target)}` | {_cell(_can_do(s))} | {_cell(', '.join(s.env_keys) or '-')} |")
+              f"{code(s.target, cell=True)} | {_cell(_can_do(s))} | {_cell(', '.join(s.env_keys) or '-')} |")
         w("")
         w("Capabilities come from a catalogue of checked servers where one matches, otherwise from tool names "
           "in your rules, otherwise from a guess based on the server's name (marked with ?).")
@@ -173,7 +185,7 @@ def render_markdown(report: Report) -> str:
         w("| --- | --- | --- | --- | --- | --- |")
         for pl in plugins:
             w(f"| {_cell(pl.agent)} | {_cell(pl.name)} | {'yes' if pl.enabled else 'no'} | "
-              f"{_cell(', '.join(pl.mcp_servers) or '-')} | {pl.hook_count} | `{_cell(pl.path)}` |")
+              f"{_cell(', '.join(pl.mcp_servers) or '-')} | {pl.hook_count} | {code(pl.path, cell=True)} |")
         w("")
 
     hooks = [h for a in report.agents for h in a.hooks]
@@ -183,25 +195,25 @@ def render_markdown(report: Report) -> str:
         w("| Agent | Event | Command | Source |")
         w("| --- | --- | --- | --- |")
         for h in hooks:
-            w(f"| {_cell(h.agent)} | {_cell(h.event)} | `{_cell(h.command)}` | `{_cell(h.source)}` |")
+            w(f"| {_cell(h.agent)} | {_cell(h.event)} | {code(h.command, cell=True)} | {code(h.source, cell=True)} |")
         w("")
 
     if report.credential_files or report.secret_env_names:
         w("## Credentials within reach")
         w("")
         for c in report.credential_files:
-            w(f"- `{c.path}`: {c.kind}")
+            w(f"- {code(c.path)}: {prose(c.kind)}")
         if report.secret_env_names:
-            w(f"- Environment variables (names only): {', '.join(f'`{n}`' for n in report.secret_env_names)}")
+            w(f"- Environment variables (names only): {', '.join(code(n) for n in report.secret_env_names)}")
         w("")
 
     w("## Configuration read")
     w("")
     for a in report.agents:
-        files = ", ".join(f"`{p}`" for p in a.config_files) or "agent folder found, no config files"
-        w(f"- **{a.agent}**: {files}")
+        files = ", ".join(code(p) for p in a.config_files) or "agent folder found, no config files"
+        w(f"- **{prose(a.agent)}**: {files}")
         for n in a.notes:
-            w(f"    - {n}")
+            w(f"    - {prose(n)}")
     w("")
     w("shrapnel reads configuration only. It never runs MCP servers, never contacts the network, "
       "and never writes secret values into this report.")
@@ -221,22 +233,25 @@ def diff(old: dict, new: dict) -> str:
     old_s = {skey(s): s for a in old.get("agents", []) for s in a.get("mcp_servers", [])}
     new_s = {skey(s): s for a in new.get("agents", []) for s in a.get("mcp_servers", [])}
 
-    out = [f"# Blast radius changes: {old.get('generated_at')} to {new.get('generated_at')}", ""]
+    out, w = _lines()
+    w(f"# Blast radius changes: {prose(old.get('generated_at'))} to {prose(new.get('generated_at'))}")
+    w("")
     sections = [
         ("New findings", [new_f[k] for k in new_f.keys() - old_f.keys()]),
         ("Resolved findings", [old_f[k] for k in old_f.keys() - new_f.keys()]),
     ]
     for title, items in sections:
-        out.append(f"## {title} ({len(items)})")
-        out.append("")
+        w(f"## {title} ({len(items)})")
+        w("")
         for f in sorted(items, key=lambda f: (-Severity(f["severity"]).rank, f["rule"])):
-            out.append(f"- **{f['severity'].upper()}** {f['rule']} {f['agent']}: {f['title']}")
-        out.append("")
+            w(f"- **{prose(f['severity'].upper())}** {prose(f['rule'])} {prose(f['agent'])}: {prose(f['title'])}")
+        w("")
     added = sorted(new_s.keys() - old_s.keys())
     removed = sorted(old_s.keys() - new_s.keys())
-    out.append(f"## MCP servers added ({len(added)}) and removed ({len(removed)})")
-    out.append("")
-    out += [f"- added: {new_s[k]['agent']} / {new_s[k]['name']} ({new_s[k]['scope']})" for k in added]
-    out += [f"- removed: {old_s[k]['agent']} / {old_s[k]['name']} ({old_s[k]['scope']})" for k in removed]
-    out.append("")
+    w(f"## MCP servers added ({len(added)}) and removed ({len(removed)})")
+    w("")
+    for word, servers, keys in (("added", new_s, added), ("removed", old_s, removed)):
+        for k in keys:
+            w(f"- {word}: {prose(servers[k]['agent'])} / {prose(servers[k]['name'])} ({prose(servers[k]['scope'])})")
+    w("")
     return "\n".join(out)
