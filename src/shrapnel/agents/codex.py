@@ -16,6 +16,7 @@ from ..util import (
     bearer_in_header,
     command_line,
     looks_like_inline_secret,
+    plain_target,
     read_toml,
     scrub_text,
     scrub_url,
@@ -244,7 +245,7 @@ def codex_server(
         inline_secret_keys=inline,
         enabled=spec.get("enabled", True) is not False,
     )
-    assess(server, policy)
+    assess(server, policy, plain_target(url, spec.get("command"), spec.get("args")))
     server.auto_approved = policy.state("*", set()) == AUTO
     profile.mcp_servers.append(server)
     if inline:

@@ -12,6 +12,7 @@ from ..util import (
     bearer_in_header,
     command_line,
     looks_like_inline_secret,
+    plain_target,
     scrub_url,
     url_has_credential,
 )
@@ -59,7 +60,7 @@ def parse_servers(
             enabled=not bool(spec.get("disabled")),
         )
         policy = generic_policy(spec)
-        assess(server, policy)
+        assess(server, policy, plain_target(url, spec.get("command"), spec.get("args")))
         server.auto_approved = policy.state("*", set()) == AUTO
         out.append(server)
         if inline:

@@ -195,7 +195,9 @@ _KIND_HINTS: list[tuple[str, re.Pattern, set[str]]] = [
 
 
 def _haystack(server: McpServer) -> str:
-    return f"{server.name} {server.target}".lower()
+    # server.target is scrubbed for display, and scrubbing can take away the words that say
+    # what the server is. The guess reads the text kept by assess(), which is never printed.
+    return f"{server.name} {getattr(server, '_seen', server.target)}".lower()
 
 
 def identify(server: McpServer) -> tuple[str, CatalogueEntry | None, set[str]]:
@@ -230,8 +232,14 @@ class ToolPolicy:
     allowlist_only: bool = False  # only the mentioned tools are reachable
 
 
-def assess(server: McpServer, policy: ToolPolicy) -> None:
-    """Fill server.kind, tools_known and capabilities."""
+def assess(server: McpServer, policy: ToolPolicy, seen: str | None = None) -> None:
+    """Fill server.kind, tools_known and capabilities.
+
+    `seen` is the server's URL or command line before it was scrubbed for display. It is kept
+    on the server outside its fields, so a later assess() can use it and no report holds it.
+    """
+    if seen is not None:
+        server._seen = seen
     kind, entry, guessed = identify(server)
     server.kind = kind
     caps: dict[str, dict] = {}

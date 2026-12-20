@@ -136,6 +136,45 @@ def _redact_shapes(text: str) -> tuple[str, int]:
     return "".join(out), hits
 
 
+# ---------------------------------------------------------------- readable or random
+
+# A credential is random; a script name, an image tag or a dated slug is made of words and
+# short numbers. `auth:generate-keys`, `auth-service:v1.2.3-alpine3.19` and
+# `stripe-payments-prod-2024-v2` are readable. A UUID, a hash and `hunter2Zq9xK7mP4w` are not.
+_PIECE = re.compile(r"[A-Za-z0-9]+")
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_RUNS = re.compile(r"[A-Za-z]+|[0-9]+")
+_ONE_CASE = re.compile(r"^(?:[A-Z]?[a-z]+|[A-Z]+)$")  # word, Word, WORD
+_CAMEL = re.compile(r"^(?:[A-Z]?[a-z]+(?:[A-Z][a-z]{2,})*|[A-Z]+)$")  # also checkSessionTokens
+_HEX = re.compile(r"^[0-9a-fA-F]+$")
+_NO_VOWEL = re.compile(r"[^aeiouy]{5}")
+
+
+def _wordlike(letters: str) -> bool:
+    """A word has vowels. Five consonants in a row, or hardly any vowel, is a random string."""
+    low = letters.lower()
+    return len(low) < 6 or (not _NO_VOWEL.search(low) and 5 * sum(c in "aeiouy" for c in low) >= len(low))
+
+
+def _readable_piece(piece: str) -> bool:
+    """One run of letters and digits that reads as a word, a number or a version."""
+    if piece.isdigit():
+        return len(piece) <= 8
+    if piece.isalpha():
+        return len(piece) <= 24 and bool(_CAMEL.match(piece)) and _wordlike(piece)
+    if len(piece) > 16 or (len(piece) >= 8 and _HEX.match(piece)):
+        return False
+    runs = _RUNS.findall(piece)  # alpine3, v2, 2025q1, sha256
+    return len(runs) <= 3 and all(r.isdigit() or (_ONE_CASE.match(r) and _wordlike(r)) for r in runs)
+
+
+def _readable(value: str) -> bool:
+    """True when every part of the value is a word or a short number. False when in doubt."""
+    if not value.isascii() or _UUID.search(value) or _SECRET_INSIDE.search(value):
+        return False
+    return all(_readable_piece(piece) for piece in _PIECE.findall(value))
+
+
 # ---------------------------------------------------------------- question 2: pointers
 
 # The only values shown in a credential's place: the whole value names where the secret is,
@@ -296,11 +335,16 @@ def _params_have_credential(params: str) -> bool:
 
 
 def _opaque(segment: str) -> bool:
-    """A long path segment of mixed letters and digits: a capability URL keeps its secret there."""
+    """A long path segment of mixed letters and digits: a capability URL keeps its secret there.
+
+    A UUID, a hash and a random string count. A slug of words and dates, such as
+    stripe-payments-prod-2024-v2, does not.
+    """
     return bool(
         _OPAQUE_SEGMENT.match(segment)
         and sum(c.isdigit() for c in segment) >= 3
         and sum(c.isalpha() for c in segment) >= 3
+        and not _readable(segment)
     )
 
 
@@ -719,6 +763,20 @@ def scrub_args(args: list[str]) -> list[str]:
 def args_have_credential(command: object, args: object) -> bool:
     """True when a server's command line holds a literal credential."""
     return _scrub_args(command_parts(command, args))[1]
+
+
+def plain_target(url: object, command: object, args: object) -> str:
+    """A server's URL or command line as the old code showed it, for guessing what the server does.
+
+    The guess needs the words this module hides for display: a path such as
+    /stripe-payments-prod/ says what the server is. This text is for matching only and is
+    never printed or stored.
+    """
+    if isinstance(url, str):
+        return _OLD_LOGIN.sub("//", url).split("?", 1)[0]
+    parts = command_parts(command, args)
+    kept = [part if hidden is None else part.partition("=")[0] for part, hidden in zip(parts, _old_decisions(parts)) if hidden != "whole"]
+    return " ".join(kept)
 
 
 def command_parts(command: object, args: object) -> list[str]:

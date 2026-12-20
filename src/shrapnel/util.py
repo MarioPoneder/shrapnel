@@ -18,6 +18,7 @@ from .redact import (  # noqa: E402,F401
     command_parts,
     is_secret_env_name,
     looks_like_inline_secret,
+    plain_target,
     rule_has_credential,
     scrub_args,
     scrub_rule,
