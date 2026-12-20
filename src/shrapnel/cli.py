@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,7 +15,33 @@ from .report import diff, render_markdown, render_text
 from .scan import run
 
 
+def _prepare_streams() -> None:
+    """Make sure printing a report cannot fail on a character the stream cannot encode.
+
+    A redirected or piped stream on Windows uses the legacy code page (cp1252 in western
+    Europe), where a server name in Japanese raises UnicodeEncodeError and the scan dies with a
+    traceback instead of a report. Such a stream is switched to UTF-8, which is also what `-o`
+    writes. An encoding the user chose with PYTHONIOENCODING is kept. In every case a
+    character that still cannot be encoded, such as a lone surrogate from a JSON escape, is
+    written as a backslash escape instead of raising.
+    """
+    chosen = os.environ.get("PYTHONIOENCODING")
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+        try:
+            if encoding != "utf8" and not chosen:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            else:
+                reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _prepare_streams()
     parser = argparse.ArgumentParser(
         prog="shrapnel",
         description="Show what the AI coding agents on this machine could reach if an injected instruction steered them.",
@@ -58,7 +85,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         text = render_text(report)
     if args.output:
-        args.output.write_text(text, encoding="utf-8")
+        try:
+            # Always UTF-8, whatever the console uses. backslashreplace for the same reason as above.
+            args.output.write_text(text, encoding="utf-8", errors="backslashreplace")
+        except OSError as e:
+            print(f"shrapnel: cannot write {args.output}: {e.strerror or e}", file=sys.stderr)
+            return 2
         print(f"Wrote {args.output} ({len(report.findings)} findings)", file=sys.stderr)
     else:
         sys.stdout.write(text)

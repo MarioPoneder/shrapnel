@@ -77,6 +77,8 @@ shrapnel scan --fail-on high        # exit 1 if anything high or critical turns 
 
 `diff` is for drift. Agent settings change quietly: a new MCP server here, an allow rule there. Keep last week's JSON and compare.
 
+A report written with `-o`, piped or redirected is UTF-8 on every platform, including Windows. Set `PYTHONIOENCODING` if you need another encoding; a character it cannot hold is then written as a backslash escape.
+
 ## In CI
 
 A repository can carry agent settings that apply to everyone who opens it: shared allow rules, hooks, MCP servers. `--fail-on` stops a risky one from merging.
