@@ -166,9 +166,18 @@ def test_an_agent_whose_only_file_is_broken_is_still_listed(tmp_path):
     assert "config unreadable" in render_text(report)
 
 
+@pytest.mark.parametrize("content,when_read", [
+    ("[" * 100_000 + "]" * 100_000, ["not a JSON object"]),
+    ('{"a": ' * 100_000 + "1" + "}" * 100_000, []),
+])
+def test_json_nested_deeper_than_python_reads_is_refused(tmp_path, content, when_read):
+    """Python 3.14 reads nesting that earlier versions refuse. Either way the scan ends and says what it did."""
+    write(tmp_path / ".claude" / "settings.json", content)
+    report = scan(tmp_path)
+    assert [u.reason for u in report.unreadable] in (["not valid JSON (nested too deeply)"], when_read)
+
+
 @pytest.mark.parametrize("content,reason", [
-    ("[" * 100_000 + "]" * 100_000, "not valid JSON (nested too deeply)"),
-    ('{"a": ' * 100_000 + "1" + "}" * 100_000, "not valid JSON (nested too deeply)"),
     ('{"a": ' + "1" * 5000 + "}", "not valid JSON"),
     ("[1, 2]", "not a JSON object"),
     ('"just a string"', "not a JSON object"),
