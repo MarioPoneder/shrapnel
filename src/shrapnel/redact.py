@@ -324,6 +324,8 @@ def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
     fragment outright, as it always did.
     """
     head, sep, rest = url.partition("//")
+    if not sep:
+        head, rest = "", url  # mcp.example.com/sse?token=... and https:/host/x: all of it is read
     head += sep
     scheme = head[:-3].lower()
     cut = min((i for i in (rest.find(c) for c in "/?#") if i >= 0), default=len(rest))
@@ -349,7 +351,7 @@ def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
             tail = tail[tail.rindex("@", 0, len(before_query)) + 1:]
     tail, _, fragment = tail.partition("#")
     path, _, query = tail.partition("?")
-    web = scheme.startswith(("http", "ws"))
+    web = scheme.startswith(("http", "ws")) or not sep
     if _SECRET_INSIDE.search(path):
         found = True
     path = "/".join(_path_segment(seg, web) for seg in path.split("/"))
@@ -362,7 +364,9 @@ def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
 
 
 def url_has_credential(url: str) -> bool:
-    return _scrub_url(url, text=False)[1]
+    # Without "//" the reading above is a guess at where the host ends, so the old test, kept
+    # at the end of this module, still counts there: it reported these URLs before.
+    return _scrub_url(url, text=False)[1] or ("//" not in url and _old_url_has_credential(url))
 
 
 def scrub_url(url: str) -> str:
@@ -373,7 +377,8 @@ def scrub_url(url: str) -> str:
     it stands, as it always was: after three slashes, with no scheme, in the middle of a path.
     """
     hidden = "//" + REDACTED + "@"
-    return _OLD_LOGIN.sub(hidden, _scrub_url(_OLD_LOGIN.sub(hidden, url), text=False)[0])
+    shown = _OLD_LOGIN.sub(hidden, _scrub_url(_OLD_LOGIN.sub(hidden, url), text=False)[0])
+    return shown.split("?", 1)[0]  # the old rule for a query string, whatever the URL looks like
 
 
 # ---------------------------------------------------------------- question 1: where a credential belongs
@@ -648,6 +653,12 @@ _OLD_SECRET_VALUE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
 )
 _OLD_LOGIN = re.compile(r"//[^/@]+@")
+
+
+def _old_url_has_credential(url: str) -> bool:
+    host = url.split("//", 1)[-1].split("/", 1)[0]
+    query = url.split("?", 1)[1].lower() if "?" in url else ""
+    return "@" in host or any(k in query for k in ("token=", "key=", "secret=", "password=", "auth="))
 
 
 def _old_inline_secret(key: str, value: str) -> bool:
