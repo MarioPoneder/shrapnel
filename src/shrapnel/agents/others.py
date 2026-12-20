@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Severity
-from ..util import read_json
+from ..util import read_json, scrub_rule
 from .mcp_json import parse_servers
 
 
@@ -28,9 +28,9 @@ def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
     if (data := read_json(cli)) is not None:
         profile.config_files.append(ctx.show(cli))
         perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
-        allow = [r for r in perms.get("allow", []) or [] if isinstance(r, str)]
-        profile.allow_rules = allow
-        profile.deny_rules = [r for r in perms.get("deny", []) or [] if isinstance(r, str)]
+        allow = [r for r in perms.get("allow") if isinstance(r, str)] if isinstance(perms.get("allow"), list) else []
+        profile.allow_rules = [scrub_rule(r) for r in allow]
+        profile.deny_rules = [scrub_rule(r) for r in perms.get("deny") if isinstance(r, str)] if isinstance(perms.get("deny"), list) else []
         profile.approval = "Cursor CLI: asks unless an allow rule matches"
         for r in allow:
             if r.replace(" ", "") in {"Shell(*)", "Shell(**)"}:

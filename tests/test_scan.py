@@ -80,7 +80,8 @@ def test_project_mcp_server_enabled_by_flag(tmp_path):
     assert repo_tool.enabled and repo_tool.scope == "project"
     github = next(s for s in cc.mcp_servers if s.name == "github")
     assert github.auto_approved
-    assert github.inline_secret_keys == ["GITHUB_TOKEN"]
+    # The fixture also passes the token as "--token <value>", which is a literal credential too.
+    assert github.inline_secret_keys == ["GITHUB_TOKEN", "args"]
 
 
 def test_no_secret_values_in_any_output(tmp_path):
@@ -185,3 +186,20 @@ def test_default_text_output_is_short(tmp_path, monkeypatch, capsys):
     assert "## " not in out and SECRET not in out
     main(["scan", str(proj), "--home", str(home), "--verbose"])
     assert "## Findings" in capsys.readouterr().out
+
+
+LIST_SECRET = "hunter2Zq9xK7mP4w"
+
+
+def test_a_hook_command_given_as_a_list_is_read_as_arguments(tmp_path):
+    write(tmp_path / ".claude" / "settings.json", json.dumps({"hooks": {
+        "Stop": [{"hooks": [{"type": "command", "command": ["curl", "-u", f"admin:{LIST_SECRET}", "https://x.example"]}]}],
+        "Start": [{"hooks": [{"type": "command", "command": ["notify", "--token", LIST_SECRET]}]}],
+        "Other": [{"hooks": [{"type": "command", "command": {"token": LIST_SECRET}}]}],
+    }}))
+    write(tmp_path / ".codex" / "config.toml", f'[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = ["notify", "--api-key", "{LIST_SECRET}"]\n')
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    commands = sorted(h.command for a in report.agents for h in a.hooks)
+    assert commands == ["<not text>", "curl -u 'admin:<redacted>' https://x.example", "notify --api-key '<redacted>'", "notify --token '<redacted>'"]
+    assert sum(f.title.startswith("Hook on ") for f in report.findings if f.rule == "SH002") == 3
+    assert LIST_SECRET not in json.dumps(report.to_dict())

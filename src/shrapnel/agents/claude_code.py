@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, Severity
-from ..util import read_json
+from ..util import hook_command, read_json, rule_has_credential, scrub_rule
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
 from . import plugins
 from .mcp_json import parse_servers
@@ -77,24 +77,38 @@ def _get(layers: dict[str, dict], *keys: str, order=("managed", "local", "projec
 
 def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: dict, path: Path) -> None:
     perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
-    for rule in perms.get("allow", []) or []:
-        if not isinstance(rule, str):
-            continue
-        profile.allow_rules.append(rule)
-        if _RISKY_BASH.match(rule.strip()) or rule.strip() in {"WebFetch", "WebFetch(*)"}:
-            ctx.add(
-                "SH003",
-                Severity.MEDIUM,
-                AGENT,
-                f"Allow rule '{rule}' approves code execution or network access without a prompt",
-                "An injected instruction can use this rule to run its own code or send data out "
-                "without you seeing a prompt. Narrow it to the exact commands you need.",
-                path,
-            )
-    profile.deny_rules.extend(r for r in perms.get("deny", []) or [] if isinstance(r, str))
-    profile.ask_rules.extend(r for r in perms.get("ask", []) or [] if isinstance(r, str))
+    # "Yes, and don't ask again" saves the approved command, or its prefix, as an allow rule,
+    # so a rule can hold a token: Bash(curl -H "Authorization: Bearer ..." ...). Rules are
+    # stored with secrets hidden.
+    for kind, rules in (("allow", profile.allow_rules), ("deny", profile.deny_rules), ("ask", profile.ask_rules)):
+        for rule in perms.get(kind) if isinstance(perms.get(kind), list) else []:
+            if not isinstance(rule, str):
+                continue
+            shown = scrub_rule(rule)
+            rules.append(shown)
+            if rule_has_credential(rule):
+                ctx.add(
+                    "SH002",
+                    Severity.HIGH,
+                    AGENT,
+                    f"Permission rule '{shown[:60]}' has a credential written into it",
+                    "The rule holds a command with the secret in it. Anything that can read this file, "
+                    "including the agent itself, gets the credential. Remove the rule and pass the "
+                    "secret through an environment variable.",
+                    path,
+                )
+            if kind == "allow" and (_RISKY_BASH.match(rule.strip()) or rule.strip() in {"WebFetch", "WebFetch(*)"}):
+                ctx.add(
+                    "SH003",
+                    Severity.MEDIUM,
+                    AGENT,
+                    f"Allow rule '{shown}' approves code execution or network access without a prompt",
+                    "An injected instruction can use this rule to run its own code or send data out "
+                    "without you seeing a prompt. Narrow it to the exact commands you need.",
+                    path,
+                )
 
-    for d in perms.get("additionalDirectories", []) or []:
+    for d in perms.get("additionalDirectories") if isinstance(perms.get("additionalDirectories"), list) else []:
         if not isinstance(d, str):
             continue
         profile.write_scope.append(d)
@@ -116,13 +130,24 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
             for group in groups if isinstance(groups, list) else []:
                 for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
                     if isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command"):
-                        profile.hooks.append(Hook(AGENT, str(event), str(h["command"]), ctx.show(path)))
+                        command, has_credential = hook_command(h["command"])
+                        profile.hooks.append(Hook(AGENT, str(event), command, ctx.show(path)))
+                        if has_credential:
+                            ctx.add(
+                                "SH002",
+                                Severity.HIGH,
+                                AGENT,
+                                f"Hook on {event} has a credential written into its command",
+                                "Anything that can read this file, including the agent itself, gets the "
+                                "credential. Read it from an environment variable in the hook instead.",
+                                path,
+                            )
                         if scope == "project":
                             ctx.add(
                                 "SH005",
                                 Severity.MEDIUM,
                                 AGENT,
-                                f"Repository hook on {event} runs '{str(h['command'])[:60]}'",
+                                f"Repository hook on {event} runs '{command[:60]}'",
                                 "A hook in a shared settings file runs on every teammate's machine with "
                                 "their full rights. Review changes to it like code.",
                                 path,

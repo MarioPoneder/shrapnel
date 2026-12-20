@@ -61,7 +61,7 @@ HIGH      3 credential files are readable by an agent that can act without askin
 MEDIUM    1 secret-named environment variable is inherited by agents started from this shell
 ```
 
-`--verbose` adds what each finding means and how to fix it, plus every MCP server with the command or URL it runs (secrets redacted), every hook, every credential file found, and every config file read.
+`--verbose` adds what each finding means and how to fix it, plus every MCP server with the command or URL it runs, every hook, every credential file found, and every config file read. Commands, URLs, hook commands and permission rules are shown with secrets redacted.
 
 ## Everyday use
 
@@ -93,7 +93,7 @@ A repository can carry agent settings that apply to everyone who opens it: share
 | Rule | What it flags |
 | --- | --- |
 | SH001 | The agent acts without asking: Claude Code `bypassPermissions` or `auto`, Codex `approval_policy = "never"` |
-| SH002 | A literal credential in an agent config file: MCP `env`, headers, URLs, OAuth client secrets |
+| SH002 | A literal credential in an agent config file: MCP `env`, headers, URLs, command-line arguments and OAuth client secrets, hook commands, and permission rules saved with a token in the command |
 | SH003 | An allow rule that approves arbitrary code or network use, such as `Bash`, `Bash(curl:*)`, `Bash(python *)`, or Cursor `Shell(*)` |
 | SH004 | A repository can start MCP servers without review (`enableAllProjectMcpServers`) |
 | SH005 | A hook in a shared repository settings file runs a command on every teammate's machine |

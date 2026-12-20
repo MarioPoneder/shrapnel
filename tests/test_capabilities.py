@@ -211,3 +211,36 @@ def test_disabled_plugin_adds_no_findings(tmp_path):
     report = scan(tmp_path)
     assert not found(report, "SH012") and not found(report, "SH014")
     assert report.agents[0].plugins[0].enabled is False
+
+
+def test_the_guess_reads_the_url_as_written_not_as_shown(tmp_path):
+    # A token-like path segment is hidden in the report. The guess must still see it.
+    token = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    servers = {
+        "pay": {"url": "https://mcp.example.com/stripe-payments-prod-2024-v2/mcp"},
+        "post": {"url": "https://mcp.example.com/team-gmail-outbound-2025q1/sse"},
+        "hook": {"url": f"https://mcp.example.com/stripe-{token}/mcp"},
+        "cmd": {"command": "npx", "args": ["mcp-remote", f"https://mcp.example.com/gmail-{token}/sse"]},
+    }
+    claude(tmp_path, servers, allow=["mcp__pay", "mcp__post", "mcp__hook", "mcp__cmd"])
+    report = scan(tmp_path)
+    by_name = {s.name: s for s in report.agents[0].mcp_servers}
+    assert {n: s.kind for n, s in by_name.items()} == {"pay": "payments", "post": "email", "hook": "payments", "cmd": "email"}
+    # Dated slugs are readable and shown. The token is not.
+    assert by_name["pay"].target == "https://mcp.example.com/stripe-payments-prod-2024-v2/mcp"
+    assert by_name["post"].target == "https://mcp.example.com/team-gmail-outbound-2025q1/sse"
+    assert by_name["hook"].target == "https://mcp.example.com/<redacted>/mcp"
+    assert by_name["cmd"].target == "npx mcp-remote 'https://mcp.example.com/<redacted>/sse'"
+    titles = [f.title for f in found(report, "SH012")]
+    assert sum("probably move money" in t for t in titles) == 2 and sum("probably send email" in t for t in titles) == 2
+    # Without the allow rules the agent asks, and that is reported as well.
+    claude(tmp_path, servers)
+    assert sum("move money" in f.title for f in found(scan(tmp_path), "SH013")) == 2
+    assert token not in json.dumps(report.to_dict()) and "_seen" not in json.dumps(report.to_dict())
+
+
+def test_the_guess_survives_a_second_assessment(tmp_path):
+    # Codex reads a plugin's servers and assesses them again with its own policy.
+    codex(tmp_path, '[mcp_servers.pay]\nurl = "https://mcp.example.com/stripe-0a1b2c3d4e5f60718293a4b5c6d7e8f9/mcp"\n')
+    [server] = scan(tmp_path).agents[0].mcp_servers
+    assert server.kind == "payments" and "<redacted>" in server.target
