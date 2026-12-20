@@ -25,7 +25,7 @@ from ..util import (
     url_has_credential,
 )
 
-from ..readings import scan_all
+from ..readings import WITHOUT_PROJECT, scan_all
 
 AGENT = "Codex"
 
@@ -38,6 +38,11 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
     """Scan Codex. With CODEX_HOME set, ~/.codex is scanned as well; see readings.scan_all()."""
     default = ctx.home / ".codex"
     switches = [("CODEX_HOME", "without CODEX_HOME")] if ctx.moved("CODEX_HOME", default) else []
+    if ctx.project is not None:
+        # Codex loads a project's .codex folder only once the project is trusted, and the
+        # user's own config applies everywhere else. A project file cannot lower what is
+        # reported for the user's.
+        switches.append(WITHOUT_PROJECT)
     profile = scan_all(ctx, switches, _scan_once)
     if profile is not None:
         ctx.report_override(AGENT, "CODEX_HOME", default, "its config")
@@ -79,21 +84,26 @@ def _scan_once(ctx: ScanContext) -> AgentProfile | None:
         profile.approval = str(approval) if approval else "default (on-request)"
 
     # "If sandbox_mode appears in any loaded config file ... Codex uses those older sandbox
-    # settings instead of default_permissions." So sandbox_mode is looked at first.
+    # settings instead of default_permissions." Which of the two a given Codex version obeys
+    # cannot be told from the file, so when either one takes the sandbox away, that is what
+    # is reported.
     named: dict = {}
-    if sandbox:
+    full = sandbox == "danger-full-access" or perms_name == ":danger-full-access"
+    if full and sandbox and perms_name and (sandbox == "danger-full-access") != (perms_name == ":danger-full-access"):
+        profile.shell_sandbox = f"sandbox_mode {sandbox} and permission profile {perms_name} disagree; the wider one is reported"
+        profile.notes.append(
+            "sandbox_mode and default_permissions are both set and only one of them is danger-full-access. Codex "
+            "documents that sandbox_mode wins; shrapnel reports the one without a sandbox, in case this Codex does not")
+    elif sandbox:
         profile.shell_sandbox = str(sandbox)
-        full = sandbox == "danger-full-access"
         if perms_name:
             profile.notes.append(f"default_permissions = {perms_name} is not used: sandbox_mode is set and wins")
     elif perms_name:
         profile.shell_sandbox = f"permission profile {perms_name}"
-        full = perms_name == ":danger-full-access"
         table, _ = get("permissions")
         named = table.get(perms_name) if isinstance(table, dict) and isinstance(table.get(perms_name), dict) else {}
     else:
         profile.shell_sandbox = "default (read-only until the folder is trusted)"
-        full = False
 
     if full:
         profile.shell_sandbox += ": no sandbox, commands run with your full user rights"
@@ -151,7 +161,7 @@ def _scan_once(ctx: ScanContext) -> AgentProfile | None:
             AGENT,
             "Sandbox is off (danger-full-access)",
             "Approved commands can read every file you can and reach any host.",
-            sandbox_src or perms_src,
+            (sandbox_src if sandbox == "danger-full-access" else perms_src) or sandbox_src or perms_src,
         )
     elif never:
         ctx.add(
@@ -187,7 +197,7 @@ def _scan_once(ctx: ScanContext) -> AgentProfile | None:
                 "SH005",
                 Severity.MEDIUM,
                 AGENT,
-                f"Repository hook on {hook.event} runs '{hook.command[:60]}'",
+                f"Repository hook on {hook.event} runs '{ctx.show.text(hook.command)[:60]}'",
                 "A hook in the repository's .codex folder runs on every teammate's machine with their "
                 "full rights once they trust the project. Review changes to it like code.",
                 path,

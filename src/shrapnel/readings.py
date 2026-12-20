@@ -18,6 +18,14 @@ from .context import ScanContext
 from .model import AgentProfile, Finding, McpServer
 
 
+# The switch that scans as if no project had been given. What a repository's own files say
+# holds inside that repository only: the same user settings are in force in every other
+# folder, and in this one until it is trusted. So a project file can add findings and can
+# never take away one that the user's or the organisation's files raise.
+PROJECT = "project"
+WITHOUT_PROJECT = (PROJECT, "without this project's files")
+
+
 def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
              scan_once: Callable[[ScanContext], AgentProfile | None]) -> AgentProfile | None:
     """Run `scan_once` with every combination of `switches` ignored, and merge the results.
@@ -28,17 +36,20 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
     """
     before = list(ctx.findings)
     ignored_before = set(ctx.ignored)
+    project = ctx.project
     passes: list[tuple[list[str], AgentProfile, list[Finding]]] = []
     try:
         for n in range(len(switches) + 1):
             for chosen in combinations(switches, n):
                 ctx.findings[:] = []
                 ctx.ignored = ignored_before | {name for name, _ in chosen}
+                ctx.project = None if PROJECT in ctx.ignored else project
                 profile = scan_once(ctx)
                 if profile is not None:
                     passes.append(([label for _, label in chosen], profile, list(ctx.findings)))
     finally:
         ctx.ignored = ignored_before
+        ctx.project = project
         ctx.findings[:] = before
     if not passes:
         return None
@@ -52,12 +63,21 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
             worst = entry
     labels, profile, _ = worst
 
-    merged: dict[str, Finding] = {}
+    # A finding that several passes raise is reported once. Two findings that one pass raises
+    # with the same key, such as two hooks on one event with a credential each, stay two.
+    merged: dict[str, list[Finding]] = {}
     for _, _, findings in passes:
+        mine: dict[str, list[Finding]] = {}
         for f in findings:
-            if f.key not in merged or f.severity.rank > merged[f.key].severity.rank:
-                merged[f.key] = f
-    ctx.findings.extend(merged.values())
+            mine.setdefault(f.key, []).append(f)
+        for key, group in mine.items():
+            known = merged.setdefault(key, [])
+            for i, f in enumerate(group):
+                if i >= len(known):
+                    known.append(f)
+                elif f.severity.rank > known[i].severity.rank:
+                    known[i] = f
+    ctx.findings.extend(f for group in merged.values() for f in group)
 
     for _, other, _ in passes:
         if other is profile:

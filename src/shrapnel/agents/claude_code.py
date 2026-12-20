@@ -18,8 +18,8 @@ from ..reading import list_dir
 from ..model import AgentProfile, Hook, Severity
 from ..util import hook_command, read_json, rule_has_credential, scrub_rule
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
-from ..readings import scan_all
-from ..util import scrub_url
+from ..readings import WITHOUT_PROJECT, scan_all
+from ..util import scrub_text, scrub_url, text_has_credential, url_has_credential
 from . import plugins
 from .mcp_json import parse_servers
 
@@ -75,6 +75,8 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
         switches.append((REMOTE, "without the cached server-managed settings"))
     if ctx.windows and ctx.program_files()[1] is not None:
         switches.append(("ProgramFiles", "with managed settings from the Program Files folder Windows records"))
+    if ctx.project is not None:
+        switches.append(WITHOUT_PROJECT)
     profile = scan_all(ctx, switches, _scan_once)
     if profile is None:
         return None
@@ -125,7 +127,16 @@ def _scan_once(ctx: ScanContext) -> AgentProfile | None:
     # Managed settings can switch off rules and hooks from the other files, so each file is
     # judged only once all of them are known.
     for scope, path, data in files:
-        _collect_rules(ctx, profile, scope, _in_effect(data, scope, layers), path)
+        effective = _in_effect(data, scope, layers)
+        _collect_rules(ctx, profile, scope, effective, path)
+        _credentials_in_ignored_parts(ctx, data, effective, path)
+    for scope in ("local", "project", "user"):
+        if _get(layers, "disableAllHooks", order=(scope,))[0] is not None:
+            if _get(layers, "disableAllHooks", order=(scope,))[0] is True:
+                profile.notes.append(
+                    f"disableAllHooks is set in {scope} settings: hooks are off while it stays there. They are "
+                    "still listed, because that file can be changed back without administrator rights")
+            break
 
     global_cfg_path = ctx.claude_json()
     global_cfg = read_json(global_cfg_path)
@@ -147,45 +158,90 @@ def _scan_once(ctx: ScanContext) -> AgentProfile | None:
 
 
 def _in_effect(data: dict, scope: str, layers: dict[str, dict]) -> dict:
-    """The part of one settings file that Claude Code applies.
+    """The part of one settings file that Claude Code applies, as far as managed settings decide it.
 
     allowManagedPermissionRulesOnly (managed) makes it ignore allow, ask and deny rules from
-    every other file. allowManagedHooksOnly (managed) and disableAllHooks do the same for
-    hooks; only managed settings can turn managed hooks off. Hook handlers that are not
-    commands are rewritten as one line each, so they are listed like the rest.
+    every other file. allowManagedHooksOnly (managed) does the same for hooks, and a managed
+    disableAllHooks turns off managed hooks as well. disableAllHooks in a user, project or
+    local file also turns hooks off, but that file can be edited back by the agent itself, so
+    its hooks stay in the report; scan() adds a note instead.
     """
     managed = layers.get("managed") or {}
     out = dict(data)
     perms = data.get("permissions")
     if scope != "managed" and managed.get("allowManagedPermissionRulesOnly") is True and isinstance(perms, dict):
         out["permissions"] = {k: v for k, v in perms.items() if k not in ("allow", "ask", "deny")}
-    hooks_off, _ = _get(layers, "disableAllHooks")
-    if scope == "managed":
-        if managed.get("disableAllHooks") is True:
-            out.pop("hooks", None)
-    elif hooks_off is True or managed.get("allowManagedHooksOnly") is True:
+    if managed.get("disableAllHooks") is True or (scope != "managed" and managed.get("allowManagedHooksOnly") is True):
         out.pop("hooks", None)
-    if isinstance(out.get("hooks"), dict):
-        out["hooks"] = {
-            event: [dict(g, hooks=[_as_command(h) for h in g["hooks"]]) if isinstance(g, dict) and isinstance(g.get("hooks"), list) else g
-                    for g in groups] if isinstance(groups, list) else groups
-            for event, groups in out["hooks"].items()
-        }
     return out
 
 
-def _as_command(handler: object) -> object:
-    """Hooks have five handler types. The four that are not commands still act for the repository."""
-    if not isinstance(handler, dict):
-        return handler
+def _handlers(hooks: object):
+    """Every (event, handler) in a settings file's hooks block."""
+    for event, groups in hooks.items() if isinstance(hooks, dict) else ():
+        for group in groups if isinstance(groups, list) else []:
+            for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
+                if isinstance(h, dict):
+                    yield event, h
+
+
+def _as_command(handler: dict) -> tuple[str, bool] | None:
+    """A hook handler as one line with secrets hidden, and whether a credential is written into it.
+
+    Hooks have five handler types. The four that are not commands still act for whoever wrote
+    the file, so they are listed like commands. None for a handler that does nothing.
+    """
     kind = handler.get("type", "command")
+    if kind == "command" and handler.get("command"):
+        return hook_command(handler["command"])
     if kind == "http" and isinstance(handler.get("url"), str):
-        return {"type": "command", "command": f"POST {scrub_url(handler['url'])} (http hook: sends the event there)"}
+        return f"POST {scrub_url(handler['url'])} (http hook: sends the event there)", url_has_credential(handler["url"])
     if kind == "mcp_tool":
-        return {"type": "command", "command": f"MCP tool {handler.get('server')}/{handler.get('tool')} (mcp_tool hook)"}
+        return scrub_text(f"MCP tool {handler.get('server')}/{handler.get('tool')} (mcp_tool hook)"), False
     if kind in ("prompt", "agent") and isinstance(handler.get("prompt"), str):
-        return {"type": "command", "command": f"{kind} hook: {handler['prompt'][:80]}"}
-    return handler
+        # Secrets are hidden before the text is cut, so a cut cannot leave half of one behind.
+        return f"{kind} hook: {scrub_text(handler['prompt'])[:80]}", text_has_credential(handler["prompt"])
+    return None
+
+
+def _rule_credential(ctx: ScanContext, shown: str, path: Path) -> None:
+    ctx.add(
+        "SH002",
+        Severity.HIGH,
+        AGENT,
+        f"Permission rule '{ctx.show.text(shown)[:60]}' has a credential written into it",
+        "The rule holds a command with the secret in it. Anything that can read this file, "
+        "including the agent itself, gets the credential. Remove the rule and pass the "
+        "secret through an environment variable.",
+        path,
+    )
+
+
+def _hook_credential(ctx: ScanContext, event: object, path: Path) -> None:
+    ctx.add(
+        "SH002",
+        Severity.HIGH,
+        AGENT,
+        f"Hook on {event} has a credential written into its command",
+        "Anything that can read this file, including the agent itself, gets the "
+        "credential. Read it from an environment variable in the hook instead.",
+        path,
+    )
+
+
+def _credentials_in_ignored_parts(ctx: ScanContext, data: dict, effective: dict, path: Path) -> None:
+    """A credential is in the file whether or not Claude Code applies the rule or hook that holds it."""
+    perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+    applied = effective.get("permissions") if isinstance(effective.get("permissions"), dict) else {}
+    for kind in ("allow", "deny", "ask"):
+        for rule in perms.get(kind) if isinstance(perms.get(kind), list) and kind not in applied else []:
+            if isinstance(rule, str) and rule_has_credential(rule):
+                _rule_credential(ctx, scrub_rule(rule), path)
+    if "hooks" not in effective:
+        for event, handler in _handlers(data.get("hooks")):
+            line = _as_command(handler)
+            if line is not None and line[1]:
+                _hook_credential(ctx, event, path)
 
 
 def _union(layers: dict[str, dict], *keys: str) -> list[str]:
@@ -275,16 +331,7 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
             shown = scrub_rule(rule)
             rules.append(shown)
             if rule_has_credential(rule):
-                ctx.add(
-                    "SH002",
-                    Severity.HIGH,
-                    AGENT,
-                    f"Permission rule '{ctx.show.text(shown)[:60]}' has a credential written into it",
-                    "The rule holds a command with the secret in it. Anything that can read this file, "
-                    "including the agent itself, gets the credential. Remove the rule and pass the "
-                    "secret through an environment variable.",
-                    path,
-                )
+                _rule_credential(ctx, shown, path)
             if kind == "allow" and (_RISKY_BASH.match(rule.strip()) or rule.strip() in {"WebFetch", "WebFetch(*)"}):
                 ctx.add(
                     "SH003",
@@ -311,34 +358,24 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
                 path,
             )
 
-    hooks = data.get("hooks")
-    if isinstance(hooks, dict):
-        for event, groups in hooks.items():
-            for group in groups if isinstance(groups, list) else []:
-                for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
-                    if isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command"):
-                        command, has_credential = hook_command(h["command"])
-                        profile.hooks.append(Hook(AGENT, str(event), command, ctx.show(path)))
-                        if has_credential:
-                            ctx.add(
-                                "SH002",
-                                Severity.HIGH,
-                                AGENT,
-                                f"Hook on {event} has a credential written into its command",
-                                "Anything that can read this file, including the agent itself, gets the "
-                                "credential. Read it from an environment variable in the hook instead.",
-                                path,
-                            )
-                        if scope == "project":
-                            ctx.add(
-                                "SH005",
-                                Severity.MEDIUM,
-                                AGENT,
-                                f"Repository hook on {event} runs '{ctx.show.text(command)[:60]}'",
-                                "A hook in a shared settings file runs on every teammate's machine with "
-                                "their full rights. Review changes to it like code.",
-                                path,
-                            )
+    for event, handler in _handlers(data.get("hooks")):
+        line = _as_command(handler)
+        if line is None:
+            continue
+        command, has_credential = line
+        profile.hooks.append(Hook(AGENT, str(event), command, ctx.show(path)))
+        if has_credential:
+            _hook_credential(ctx, event, path)
+        if scope == "project":
+            ctx.add(
+                "SH005",
+                Severity.MEDIUM,
+                AGENT,
+                f"Repository hook on {event} runs '{ctx.show.text(command)[:60]}'",
+                "A hook in a shared settings file runs on every teammate's machine with "
+                "their full rights. Review changes to it like code.",
+                path,
+            )
 
     if data.get("enableAllProjectMcpServers") is True:
         ctx.add(
@@ -380,19 +417,32 @@ def _approval(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) 
         mode, scope = value, candidate
         break
 
-    def switched_off(*keys: str) -> bool:  # "disable" in any settings file
-        return any(_get(layers, *keys, order=(s,))[0] == "disable" for s in ("managed", "local", "project", "user"))
+    # disableBypassPermissionsMode and disableAutoMode work from any file. Only managed
+    # settings are out of the agent's reach, though: a lock in the user's own file, in the
+    # repository or in settings.local.json can be removed by whatever can write that file, the
+    # agent included. So only a managed lock takes a finding away. Another file's lock is noted.
+    def switched_off(scopes: tuple[str, ...], *keys: str) -> str | None:
+        return next((s for s in scopes if _get(layers, *keys, order=(s,))[0] == "disable"), None)
 
+    def lock(scopes: tuple[str, ...], name: str) -> str | None:
+        return switched_off(scopes, "permissions", name) or (switched_off(scopes, name) if name == "disableAutoMode" else None)
+
+    others = ("local", "project", "user")
     blocked = ""
-    if mode == "bypassPermissions" and switched_off("permissions", "disableBypassPermissionsMode"):
-        blocked = "bypassPermissions is set but disableBypassPermissionsMode blocks it"
-    if mode == "auto" and (switched_off("disableAutoMode") or switched_off("permissions", "disableAutoMode")):
-        blocked = "auto is set but disableAutoMode blocks it"
+    for value, name in (("bypassPermissions", "disableBypassPermissionsMode"), ("auto", "disableAutoMode")):
+        if mode != value:
+            continue
+        if lock(("managed",), name):
+            blocked = f"{value} is set but {name} blocks it"
+        elif lock(others, name):
+            profile.notes.append(
+                f"{name} is set in {lock(others, name)} settings, which blocks {value} while it stays there. "
+                f"{value} is still reported, because only a lock in managed settings cannot be edited away")
     if blocked:
         profile.notes.append(blocked)
         mode = None
 
-    auto_off = switched_off("disableAutoMode") or switched_off("permissions", "disableAutoMode")
+    auto_off = lock(("managed", "user"), "disableAutoMode")
     if mode:
         profile.approval = f"{mode} (from {scope} settings)"
     elif auto_off:

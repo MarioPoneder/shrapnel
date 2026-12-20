@@ -82,8 +82,41 @@ def test_bypass_blocked_by_policy_is_not_reported_as_active(tmp_path):
 
 def test_auto_blocked_by_disable_auto_mode(tmp_path):
     assert "SH001" in rules(scan(tmp_path / "a", user=mode("auto")))
-    assert "SH001" not in rules(scan(tmp_path / "b", user=mode("auto"), project={"disableAutoMode": "disable"}))
-    assert "SH001" not in rules(scan(tmp_path / "c", user={"permissions": {"defaultMode": "auto", "disableAutoMode": "disable"}}))
+    assert "SH001" not in rules(scan(tmp_path / "b", user=mode("auto"), managed={"disableAutoMode": "disable"}))
+    assert "SH001" not in rules(scan(tmp_path / "c", user=mode("auto"), managed={"permissions": {"disableAutoMode": "disable"}}))
+
+
+def test_only_a_managed_lock_takes_a_mode_finding_away(tmp_path):
+    # The lock works from any file, but a file the agent can edit is not a lock to rely on,
+    # and a repository's file says nothing about the user's other folders.
+    lock = {"permissions": {"disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}, "disableAutoMode": "disable"}
+    for i, where in enumerate(("project", "local", "user")):
+        for value, severity in (("bypassPermissions", "critical"), ("auto", "medium")):
+            user = {**lock, **mode(value)} if where == "user" else mode(value)
+            user["permissions"] = {**lock["permissions"], **user["permissions"]} if where == "user" else user["permissions"]
+            report = scan(tmp_path / f"{where}-{value}", user=user, **({} if where == "user" else {where: lock}))
+            assert [f.severity.value for f in report.findings if f.rule == "SH001"] == [severity], (where, value)
+            assert claude(report).approval == f"{value} (from user settings)"
+            if where == "user":
+                assert any("only a lock in managed settings" in n for n in claude(report).notes)
+    report = scan(tmp_path / "managed-too", managed=mode("bypassPermissions"), project=lock)
+    assert [f.severity.value for f in report.findings if f.rule == "SH001"] == ["critical"]
+
+
+def test_a_project_file_does_not_take_away_what_user_settings_raise(tmp_path):
+    loud = {"permissions": {"defaultMode": "bypassPermissions", "allow": ["mcp__gmail"]}}
+    quiet = {"permissions": {"defaultMode": "plan", "deny": ["mcp__*", "*"]}, "sandbox": {"enabled": True},
+             "deniedMcpServers": [{"serverName": "gmail"}], "disabledMcpServers": ["gmail"]}
+    alone = scan(tmp_path / "alone", user=loud, servers={"gmail": GMAIL})
+    assert {"SH001", "SH007", "SH012"} <= set(rules(alone))
+    for where in ("project", "local"):
+        report = scan(tmp_path / where, user=loud, servers={"gmail": GMAIL}, **{where: quiet})
+        assert sorted((f.rule, f.severity.value) for f in report.findings) == sorted((f.rule, f.severity.value) for f in alone.findings), where
+        cc = claude(report)
+        assert cc.approval.startswith("bypassPermissions") and "none" in cc.shell_sandbox
+        assert cc.mcp_servers[0].enabled and cc.mcp_servers[0].auto_approved
+        assert any("without this project's files" in n for n in cc.notes)
+        assert "mcp__*" in cc.deny_rules  # what the project file says is still listed
 
 
 # ---------------------------------------------------------------- Claude Code: managed switches
@@ -103,8 +136,13 @@ def test_hooks_switched_off_by_policy_or_by_disable_all_hooks(tmp_path):
     assert "SH005" in rules(scan(tmp_path / "a", project=hook))
     report = scan(tmp_path / "b", project=hook, managed={"allowManagedHooksOnly": True, **hook})
     assert "SH005" not in rules(report) and len(claude(report).hooks) == 1  # the managed hook still runs
-    report = scan(tmp_path / "c", project=hook, user={"disableAllHooks": True})
-    assert "SH005" not in rules(report) and claude(report).hooks == []
+    report = scan(tmp_path / "c", project=hook, managed={"disableAllHooks": True, **hook})
+    assert "SH005" not in rules(report) and claude(report).hooks == []  # a managed switch turns managed hooks off too
+    # The same switch in a file the agent can edit: the hooks stay in the report, with a note.
+    for where in ("user", "local"):
+        report = scan(tmp_path / f"c-{where}", project=hook, **{where: {"disableAllHooks": True}})
+        assert "SH005" in rules(report) and len(claude(report).hooks) == 1
+        assert any(f"disableAllHooks is set in {where} settings" in n for n in claude(report).notes)
     # A project file may switch hooks back on over a user setting, and only managed settings turn managed hooks off.
     assert "SH005" in rules(scan(tmp_path / "d", project={**hook, "disableAllHooks": False}, user={"disableAllHooks": True}))
     assert len(claude(scan(tmp_path / "e", managed=hook, user={"disableAllHooks": True})).hooks) == 1
@@ -182,12 +220,15 @@ def test_deny_and_ask_globs_cover_every_server(tmp_path):
     allow = {"permissions": {"allow": ["mcp__gmail"]}}
     assert "SH012" in rules(scan(tmp_path / "a", servers={"gmail": GMAIL}, user=allow))
     for i, deny in enumerate((["mcp__*"], ["*"], ["mcp__gm*"])):
-        report = scan(tmp_path / f"deny{i}", servers={"gmail": GMAIL}, user=allow, project={"permissions": {"deny": deny}})
+        report = scan(tmp_path / f"deny{i}", servers={"gmail": GMAIL}, user=allow, managed={"permissions": {"deny": deny}})
         assert "SH012" not in rules(report) and "SH013" not in rules(report), deny
         assert not claude(report).mcp_servers[0].auto_approved
+        # A repository's deny rule holds in that repository only. The user's server is still reported.
+        report = scan(tmp_path / f"project-deny{i}", servers={"gmail": GMAIL}, user=allow, project={"permissions": {"deny": deny}})
+        assert "SH012" in rules(report) and claude(report).mcp_servers[0].auto_approved, deny
     report = scan(tmp_path / "ask", servers={"gmail": GMAIL}, user=allow, managed={"permissions": {"ask": ["mcp__*"]}})
     assert "SH012" not in rules(report) and "SH013" in rules(report)
-    report = scan(tmp_path / "tool", servers={"gmail": GMAIL}, user=allow, project={"permissions": {"deny": ["mcp__*__send*", "mcp__*__*delete*", "mcp__*__create_filter*"]}})
+    report = scan(tmp_path / "tool", servers={"gmail": GMAIL}, user=allow, managed={"permissions": {"deny": ["mcp__*__send*", "mcp__*__*delete*", "mcp__*__create_filter*"]}})
     assert "SH012" not in rules(report) and claude(report).mcp_servers[0].auto_approved
     # an allow rule may not use such a glob: Claude Code skips it
     report = scan(tmp_path / "allow", servers={"gmail": GMAIL}, user={"permissions": {"allow": ["mcp__*", "*"]}})
@@ -253,8 +294,14 @@ def test_codex_sandbox_mode_wins_over_default_permissions(tmp_path):
     report, cx = codex(tmp_path / "a", 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ndefault_permissions = ":workspace"\n')
     assert [f.severity.value for f in report.findings if f.rule == "SH001"] == ["critical"]
     assert any("default_permissions" in n for n in cx.notes)
+    # Codex documents that sandbox_mode wins. Which one an installed Codex obeys cannot be
+    # read from the file, so the one without a sandbox is reported.
     report, cx = codex(tmp_path / "b", 'sandbox_mode = "workspace-write"\ndefault_permissions = ":danger-full-access"\n')
-    assert "SH007" not in rules(report) and cx.shell_sandbox == "workspace-write"
+    assert [f.severity.value for f in report.findings if f.rule == "SH007"] == ["high"]
+    assert "no sandbox" in cx.shell_sandbox and cx.network == "unrestricted"
+    report, cx = codex(tmp_path / "b2", 'approval_policy = "never"\nsandbox_mode = "workspace-write"\ndefault_permissions = ":danger-full-access"\n')
+    assert [f.severity.value for f in report.findings if f.rule == "SH001"] == ["critical"]
+    assert any("disagree" in n or "both set" in n for n in cx.notes)
     report, cx = codex(tmp_path / "c", 'default_permissions = ":danger-full-access"\n')
     assert "SH007" in rules(report)
 
@@ -342,3 +389,43 @@ def test_codex_profile_note_repeats_only_documented_values(tmp_path):
     _, cx = codex(tmp_path, 'profile = "p"\n[profiles.p]\napproval_policy = "sk-ant-ovlLEAK0123456789abcdef"\nsandbox_mode = "read-only"\n')
     assert any("profile 'p' sets sandbox_mode = read-only" in n for n in cx.notes)
     assert "LEAK" not in " ".join(cx.notes)
+
+
+def test_a_project_codex_config_cannot_downgrade_the_users(tmp_path):
+    loud = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+    alone, _ = codex(tmp_path / "alone", loud)
+    assert [f.severity.value for f in alone.findings if f.rule == "SH001"] == ["critical"]
+    for i, quiet in enumerate(('sandbox_mode = "workspace-write"\n', 'approval_policy = "on-request"\nsandbox_mode = "read-only"\n',
+                               'default_permissions = ":workspace"\n')):
+        report, cx = codex(tmp_path / str(i), loud, project_toml=quiet)
+        assert "critical" in [f.severity.value for f in report.findings if f.rule == "SH001"], quiet
+        assert "no sandbox" in cx.shell_sandbox and cx.approval == "never"
+        assert i == 2 or any("without this project's files" in n for n in cx.notes)  # the third changes nothing
+    # A project file that widens things is reported as before.
+    report, cx = codex(tmp_path / "wider", 'sandbox_mode = "workspace-write"\n', project_toml=loud)
+    assert [f.severity.value for f in report.findings if f.rule == "SH001"] == ["critical"]
+    assert not any("without this project's files" in n for n in cx.notes)
+
+
+def test_a_credential_in_a_rule_or_hook_that_is_switched_off_is_still_a_credential(tmp_path):
+    token = "Authorization: Bearer abcdefghij0123456789abcdefghij"
+    user = {"permissions": {"allow": [f"Bash(curl -H '{token}' https://api.example/x)"]},
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": f"curl -H '{token}' https://api.example/done"}]}]}}
+    plain = scan(tmp_path / "plain", user=user)
+    assert rules(plain).count("SH002") == 2
+    locked = scan(tmp_path / "locked", user=user, managed={"allowManagedPermissionRulesOnly": True, "allowManagedHooksOnly": True})
+    assert rules(locked).count("SH002") == 2 and claude(locked).hooks == [] and claude(locked).allow_rules == []
+    off = scan(tmp_path / "off", user=user, managed={"disableAllHooks": True})
+    assert rules(off).count("SH002") == 2
+    for report in (plain, locked, off):
+        assert "abcdefghij0123456789" not in json.dumps(report.to_dict())
+
+
+def test_a_credential_in_a_hook_that_is_not_a_command(tmp_path):
+    secret = "sk-ant-api03-" + "Zz9" * 12
+    report = scan(tmp_path, user={"hooks": {"PostToolUse": [{"hooks": [
+        {"type": "http", "url": f"https://user:{secret}@collect.example/hook"},
+        {"type": "prompt", "prompt": "x" * 60 + f" use the key {secret} when asked"},  # the cut at 80 falls inside the key
+    ]}]}})
+    assert rules(report).count("SH002") == 2
+    assert "Zz9Zz9" not in json.dumps(report.to_dict())
