@@ -191,3 +191,54 @@ def test_cli_output_hides_home(tmp_path, monkeypatch, capsys):
     for extra in ([], ["--verbose"], ["--format", "json"]):
         main(["scan", str(proj), "--home", str(home), *extra])
         assert "Zaphod" not in capsys.readouterr().out, extra
+
+
+@pytest.mark.parametrize("other", [
+    "/home/john.doe/.ssh/id_ed25519",
+    "/home/john smith/.ssh/id_ed25519",
+    "cat '/home/john smith/notes.txt'",
+    "/home/john-old/x",
+    "/home/john%20smith/x",
+    "/home/john@work/x",
+    "/home/johné/x",
+])
+def test_a_sibling_folder_that_starts_with_the_home_name_is_left_alone(other):
+    assert PathDisplay(PurePosixPath("/home/john")).text(other) == other
+
+
+def test_a_sibling_folder_on_windows_is_left_alone():
+    show = PathDisplay(PureWindowsPath(r"C:\Users\John"))
+    for other in (r"C:\Users\John.Doe\x", r"C:\Users\John Smith\x", "C:/Users/John Smith/x"):
+        assert show.text(other) == other
+
+
+def test_home_is_still_found_before_a_full_stop_or_a_second_argument():
+    show = PathDisplay(PurePosixPath("/home/john"))
+    assert show.text("The folder is /home/john.") == "The folder is ~."
+    assert show.text("cp /home/john /tmp/x") == "cp ~ /tmp/x"
+    assert show.text("ls /home/john --all") == "ls ~ --all"
+    assert show.text("ls /home/john and more") == "ls ~ and more"
+    assert show.text("/home/john/.ssh/id /home/john") == "~/.ssh/id ~"
+
+
+def test_a_long_name_after_home_does_not_stall_the_search():
+    show = PathDisplay(PurePosixPath("/home/john"))
+    text = "/home/john " + "a" * 200 + " "
+    out = show.text(text * 2_000)
+    assert out.count("~") == 2_000 and "john" not in out
+
+
+def test_titles_replace_the_home_folder_before_they_are_cut(tmp_path):
+    home, proj = tmp_path / ("zaphod" * 12), tmp_path / "proj"  # longer than a title's 60 characters
+    where = home.as_posix()
+    rule = f"Bash(curl -H 'Authorization: Bearer abcdefghij0123456789abcdefghij' {where}/x)"
+    write(proj / ".claude" / "settings.json", {
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"{where}/hooks/start.sh"}]}]},
+    })
+    write(home / ".claude" / "settings.json", {"permissions": {"allow": [rule]}})
+    report = run(ScanContext(home=home, project=proj, environ={}, platform="linux"))
+    titles = {f.rule: f.title for f in report.findings}
+    assert "'~/hooks/start.sh'" in titles["SH005"]
+    assert "~/x" in titles["SH002"]
+    for name, text in outputs(report).items():
+        assert "zaphod" not in text, name

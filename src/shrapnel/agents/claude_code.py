@@ -94,7 +94,7 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
                     "SH002",
                     Severity.HIGH,
                     AGENT,
-                    f"Permission rule '{shown[:60]}' has a credential written into it",
+                    f"Permission rule '{ctx.show.text(shown)[:60]}' has a credential written into it",
                     "The rule holds a command with the secret in it. Anything that can read this file, "
                     "including the agent itself, gets the credential. Remove the rule and pass the "
                     "secret through an environment variable.",
@@ -150,7 +150,7 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
                                 "SH005",
                                 Severity.MEDIUM,
                                 AGENT,
-                                f"Repository hook on {event} runs '{command[:60]}'",
+                                f"Repository hook on {event} runs '{ctx.show.text(command)[:60]}'",
                                 "A hook in a shared settings file runs on every teammate's machine with "
                                 "their full rights. Review changes to it like code.",
                                 path,

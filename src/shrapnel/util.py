@@ -58,6 +58,13 @@ _PATH_CHAR = r"A-Za-z0-9_"
 _PATH_START = rf"(?:(?<![{_PATH_CHAR}.~-])|(?<=(?<![{_PATH_CHAR}.~/\\-])-[A-Za-z]))"
 
 
+# Where the home folder's name must not end: inside a longer name. With home /home/john these
+# are other people's folders: /home/johnny, /home/john.doe, /home/john-old, /home/john%20smith
+# and /home/john smith/x. A full stop that ends a sentence, and a space before a second
+# argument that is not a path, do end the name.
+_HOME_END = r"(?![\w+@~-])(?!\.\w)(?!%[0-9A-Fa-f]{2})(?! \w[^\s/\\'\"]*[\\/])"
+
+
 def _home_pattern(home: PurePath) -> re.Pattern | None:
     """A regex that finds `home` inside free text, however the text spells it.
 
@@ -90,7 +97,7 @@ def _home_pattern(home: PurePath) -> re.Pattern | None:
 
     body = sep.join(part(x) for x in parts[1:])
     insensitive = isinstance(home, PureWindowsPath) or sys.platform == "darwin"
-    return re.compile(head + body + rf"(?![{_PATH_CHAR}-])", re.IGNORECASE if insensitive else 0)
+    return re.compile(head + body + _HOME_END, re.IGNORECASE if insensitive else 0)
 
 
 class PathDisplay:
