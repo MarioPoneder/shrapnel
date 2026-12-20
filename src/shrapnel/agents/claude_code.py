@@ -28,9 +28,12 @@ _RISKY_BASH = re.compile(
 
 def _settings_files(ctx: ScanContext) -> list[tuple[str, Path]]:
     files = [(f"managed", d / "managed-settings.json") for d in ctx.managed_dirs()]
-    files.append(("user", ctx.home / ".claude" / "settings.json"))
+    user = ctx.home / ".claude" / "settings.json"
+    files.append(("user", user))
     if ctx.project:
-        files.append(("project", ctx.project / ".claude" / "settings.json"))
+        shared = ctx.project / ".claude" / "settings.json"
+        if shared != user:  # scanning from the home folder: it is one file, so read it once
+            files.append(("project", shared))
         files.append(("local", ctx.project / ".claude" / "settings.local.json"))
     return files
 

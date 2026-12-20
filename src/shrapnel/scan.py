@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import platform
+from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
+from enum import Enum
 
 from . import __version__
 from .agents import claude_code, codex, others
@@ -100,17 +102,48 @@ def run(ctx: ScanContext) -> Report:
 
     order = {s: s.rank for s in Severity}
     ctx.findings.sort(key=lambda f: (-order[f.severity], f.rule, f.agent, f.title))
-    return Report(
+    report = Report(
         tool_version=__version__,
         generated_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         host=platform.system(),
-        project=ctx.project.name if ctx.project else None,
+        project=_project_name(ctx),
         agents=agents,
         credential_files=creds,
         secret_env_names=env_names,
         findings=ctx.findings,
         unreadable=unreadable,
     )
+    # Config values are free text: a command line, a hook command or a directory list can
+    # spell out the home folder. Every string in the report goes through the same filter, so
+    # no output format can show the username.
+    _map_strings(report, ctx.show.text)
+    return report
+
+
+def _project_name(ctx: ScanContext) -> str | None:
+    """The project folder's own name. Scanning from the home folder must not print the username."""
+    if ctx.project is None:
+        return None
+    if ctx.project in ctx.show.homes:
+        return "~"
+    return ctx.project.name or str(ctx.project)
+
+
+def _map_strings(node, fn):
+    """Apply fn to every string held by a dataclass, list or dict, in place."""
+    if isinstance(node, Enum):
+        return node
+    if isinstance(node, str):
+        return fn(node)
+    if isinstance(node, list):
+        node[:] = [_map_strings(x, fn) for x in node]
+    elif isinstance(node, dict):
+        for k in node:
+            node[k] = _map_strings(node[k], fn)
+    elif is_dataclass(node):
+        for f in fields(node):
+            setattr(node, f.name, _map_strings(getattr(node, f.name), fn))
+    return node
 
 
 def _failure(e: Exception) -> tuple[object, str]:

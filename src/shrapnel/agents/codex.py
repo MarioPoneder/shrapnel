@@ -39,7 +39,7 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
         layers.append(("user", user_path, cfg))
     if ctx.project:
         proj_path = ctx.project / ".codex" / "config.toml"
-        if (cfg := read_toml(proj_path)) is not None:
+        if proj_path != user_path and (cfg := read_toml(proj_path)) is not None:
             layers.append(("project", proj_path, cfg))
     if not layers and not home.is_dir():
         return None
