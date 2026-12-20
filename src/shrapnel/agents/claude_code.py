@@ -22,17 +22,15 @@ from ..readings import WITHOUT_PROJECT, scan_all
 from ..util import scrub_text, scrub_url, text_has_credential, url_has_credential
 from . import plugins
 from .mcp_json import parse_servers
+from ..allow_rules import MATCHER as _RISKY_BASH
 
 AGENT = "Claude Code"
 # The switch that leaves the cached server-managed settings out of a pass.
 REMOTE = "remote-settings.json"
 
-# Bash rules that let the agent run arbitrary code or reach the network.
-_RISKY_BASH = re.compile(
-    r"^Bash(\((\*|:\*|\s*)\))?$"
-    r"|^Bash\((sudo|sh|bash|zsh|fish|python[0-9.]*|node|deno|bun|ruby|perl|php|npx|uvx|pipx|curl|wget|nc|ncat|ssh|scp|rsync|docker|kubectl|eval|env|xargs|aws|gcloud|az)\b",
-    re.IGNORECASE,
-)
+# Allow rules that let the agent run arbitrary code or reach the network. How a rule is read
+# lives in allow_rules.py; _RISKY_BASH.match(rule) is truthy for Bash, PowerShell and WebFetch
+# rules alike. The name is from when it was one regex for Bash.
 
 
 def _settings_files(ctx: ScanContext) -> list[tuple[str, Path]]:

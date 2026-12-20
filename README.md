@@ -122,6 +122,20 @@ A config file that cannot be parsed is never read as "nothing to see". The first
 
 Severity rises when an agent can act without asking, because then an injected instruction needs no help from you.
 
+### What SH003 looks for
+
+SH003 reads an allow rule the way Claude Code [matches it](https://code.claude.com/docs/en/permissions):
+
+- `Bash`, `Bash(*)`, `PowerShell` and `PowerShell(*)` approve every command.
+- A `*` in the program's place approves any program: `Bash(* --version)` also matches `bash -c '...' --version`.
+- A `*` inside the first word matches every program that starts that way. `Bash(c*)` takes in `curl` and is flagged. `Bash(ls*)` matches `ls` and `lsof` and is not.
+- A shell, an interpreter, a runner or a network tool approves whatever follows it: `Bash(sh -c *)`, `Bash(python *)`, `Bash(npx *)`, `Bash(docker exec *)`, `Bash(curl *)`, `PowerShell(Invoke-Expression *)`, `Bash(pwsh -Command *)`, `Bash(cmd /c *)`. The program is recognised by path (`/usr/bin/curl`), with `.exe`, and behind what Claude Code strips before matching: `VAR=value`, `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin`.
+- A broad tool is flagged when the `*` follows it directly or follows a subcommand that runs things: `Bash(git *)`, `Bash(npm *)`, `Bash(make *)`, `Bash(uv run *)`, `Bash(npm install *)`, `Bash(gh api *)`. `Bash(git commit *)` and `Bash(npm run *)` are not.
+- `WebFetch` and `WebFetch(domain:*)` approve every URL.
+- Gemini CLI `tools.allowed` entries are read the same way: `run_shell_command` approves every command, and `run_shell_command(git)` is a prefix, like `Bash(git *)`.
+
+The list of programs is in `src/shrapnel/allow_rules.py`. It cannot be complete: many programs can be made to run another one. A rule for a program that is not on the list is not flagged.
+
 ## What MCP servers can do
 
 shrapnel never starts an MCP server, so it never sees a server's live tool list. It works out what a server can do from three sources, best first:

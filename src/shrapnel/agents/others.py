@@ -18,6 +18,8 @@ from ..reading import list_dir
 from ..model import AgentProfile, Severity
 from ..util import read_json, scrub_rule
 from .mcp_json import parse_servers
+from ..allow_rules import risky_gemini_tool
+from ..util import scrub_args
 
 
 def scan_cursor(ctx: ScanContext) -> AgentProfile | None:
@@ -72,6 +74,25 @@ def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
         sandbox = tools.get("sandbox", data.get("sandbox"))
         if sandbox not in (None, False):
             profile.shell_sandbox = f"sandbox: {sandbox}"
+        # tools.allowed: "Tool names that bypass the confirmation dialog", for example
+        # run_shell_command(git). The text in brackets is matched as a command prefix.
+        for entry in tools.get("allowed") or [] if isinstance(tools.get("allowed"), list) else []:
+            if isinstance(entry, str):
+                # An entry holds a command prefix, which can hold a token. It is printed only
+                # after the same redaction as a server's arguments.
+                shown = scrub_args([entry])[0]
+                profile.allow_rules.append(shown)
+                if risky_gemini_tool(entry):
+                    ctx.add(
+                        "SH003",
+                        Severity.MEDIUM,
+                        "Gemini CLI",
+                        f"tools.allowed entry '{shown}' approves code execution or network access without a prompt",
+                        "Gemini CLI runs matching shell commands without the confirmation dialog, so an "
+                        "injected instruction can run its own code or send data out. Narrow the entry to "
+                        "the exact command prefix you need.",
+                        path,
+                    )
     if not profile.config_files and not (ctx.home / ".gemini").is_dir():
         return None
     return profile
