@@ -262,3 +262,46 @@ def test_findings_for_git_options(tmp_path):
     ]}, "sandbox": {"enabled": True}})
     report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
     assert {f.title.split("'")[1] for f in report.findings if f.rule == "SH003"} == {"Bash(git -C * *)", "Bash(git -C:*)"}
+
+
+# ---------------------------------------------------------------- -v after a wrapper
+
+
+@pytest.mark.parametrize("rule", [
+    # GNU timeout and GNU time run the command when -v is given: it only makes them say more
+    "Bash(timeout -v 30 curl *)", "Bash(timeout -v *)", "Bash(timeout -v -s KILL 30 python *)",
+    "Bash(/usr/bin/time -v *)", "Bash(/usr/bin/time -v python *)",
+    # `time` is the program, not the shell's keyword, behind another wrapper or an assignment
+    "Bash(nice time -v sh -c *)", "Bash(command time -v curl *)", "Bash(FOO=1 time -v python *)", "Bash(time nice time -v python *)",
+])
+def test_a_wrapper_that_runs_the_command_with_v_does_not_hide_it(rule):
+    assert risky_allow_rule(rule)
+
+
+@pytest.mark.parametrize("rule", [
+    # `command -v` and `command -V` look a name up and run nothing
+    "Bash(command -v *)", "Bash(command -V *)", "Bash(command -v curl)",
+    # a bare `time` at the front is the shell's keyword, which has no -v: bash runs a program named -v.
+    # A bare `time` right after it is the keyword again.
+    "Bash(time -v python *)", "Bash(time -v *)", "Bash(time time -v python *)", "Bash(time -p time -v python *)",
+    # GNU time -V prints its version and stops; timeout has no -V, nor nice, nohup and stdbuf -v
+    "Bash(/usr/bin/time -V python *)", "Bash(timeout -V 30 curl *)", "Bash(nice -v python *)", "Bash(nohup -v curl *)",
+    # a program that is not on the list, behind a wrapper with -v
+    "Bash(timeout -v 30 npm test)", "Bash(/usr/bin/time -v ls *)",
+])
+def test_a_name_lookup_or_a_wrapper_that_stops_at_v_is_not_flagged(rule):
+    assert risky_allow_rule(rule) is None
+
+
+def test_gemini_entries_with_a_verbose_wrapper():
+    assert risky_gemini_tool("run_shell_command(timeout -v)")
+    for entry in ("run_shell_command(command -v)", "run_shell_command(time -v)"):
+        assert not risky_gemini_tool(entry), entry
+
+
+def test_findings_for_a_verbose_wrapper(tmp_path):
+    write(tmp_path / ".claude" / "settings.json", {"permissions": {"allow": [
+        "Bash(timeout -v 30 curl *)", "Bash(/usr/bin/time -v *)", "Bash(time -v python *)", "Bash(command -v *)",
+    ]}, "sandbox": {"enabled": True}})
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    assert {f.title.split("'")[1] for f in report.findings if f.rule == "SH003"} == {"Bash(timeout -v 30 curl *)", "Bash(/usr/bin/time -v *)"}
