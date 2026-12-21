@@ -63,6 +63,21 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
             worst = entry
     labels, profile, _ = worst
 
+    # What a server lets the agent do is a finding of the pass that read the server, like
+    # every other finding. Raised from the merged profile, it came from the one copy of each
+    # server kept below, and what the user's own files allow was lost when another pass read
+    # the same server with a wider approval. The pass to show is chosen above without these
+    # findings, as it was before.
+    from .scan import mcp_findings  # scan imports the readers, and the readers import this module
+
+    for _, other, findings in passes:
+        seen = len(ctx.findings)
+        for server in other.mcp_servers:
+            if server.enabled:
+                mcp_findings(ctx, other.agent, server)
+        findings += ctx.findings[seen:]
+        del ctx.findings[seen:]
+
     # A finding that several passes raise is reported once. Two findings that one pass raises
     # with the same key, such as two hooks on one event with a credential each, stay two.
     merged: dict[str, list[Finding]] = {}

@@ -438,3 +438,77 @@ def test_a_managed_mcp_file_without_a_server_map_switches_nothing_off(tmp_path):
         write(tmp_path / str(i) / "etc" / "ClaudeCode" / "managed-mcp.json", content)
         report = run(context(tmp_path / str(i), home, proj, "linux"))
         assert claude(report).mcp_servers[0].enabled is loaded and ("SH012" in rules(report)) is loaded, content
+
+
+# ---------------------------------------------------------------- what a server may do, in every reading
+
+SEND = {"permissions": {"allow": ["mcp__gmail__send_email"]}}
+TOOLS = ["mcp__gmail__send_email", "mcp__gmail__create_filter*", "mcp__gmail__*delete*"]
+# Allows the server as a whole and takes back the tools behind the finding above.
+WHOLE = {"permissions": {"allow": ["mcp__gmail"], "deny": TOOLS}}
+SENDS = ("SH012", "high", "Claude Code can send email through MCP server 'gmail' without asking")
+
+
+def found(report) -> list[tuple[str, str, str]]:
+    return [(f.rule, f.severity.value, f.title) for f in report.findings]
+
+
+def test_a_project_file_that_allows_a_whole_server_does_not_take_away_a_tool_the_user_allowed(tmp_path):
+    alone = scan(tmp_path / "alone", user=SEND, servers={"gmail": GMAIL})
+    assert SENDS in found(alone)
+    for where in ("project", "local"):
+        for word in ("deny", "ask"):
+            other = {"permissions": {"allow": ["mcp__gmail"], word: TOOLS}}
+            report = scan(tmp_path / f"{where}-{word}", user=SEND, servers={"gmail": GMAIL}, **{where: other})
+            assert set(found(alone)) <= set(found(report)), (where, word)
+            assert found(report).count(SENDS) == 1
+            # Still one server in the report: the copy with the wider approval.
+            assert [(s.name, s.enabled, s.auto_approved) for s in claude(report).mcp_servers] == [("gmail", True, True)]
+            assert "acts without asking" in render_text(report) and "1 MCP server (1 auto-approved)" in render_text(report)
+
+
+def test_a_finding_that_both_readings_raise_is_reported_once(tmp_path):
+    report = scan(tmp_path, user=SEND, servers={"gmail": GMAIL}, project={"permissions": {"allow": ["Bash(npm test)"]}})
+    assert found(report).count(SENDS) == 1 and rules(report).count("SH013") == 1
+
+
+def test_a_tool_named_in_a_project_file_does_not_take_away_sh006(tmp_path):
+    thing = {"thing": {"command": "node", "args": ["thing.js"]}}
+    allow = {"permissions": {"allow": ["mcp__thing"]}}
+    alone = scan(tmp_path / "alone", user=allow, servers=thing)
+    assert [f.title for f in alone.findings if f.rule == "SH006"] == ["Tools of MCP server 'thing' run without asking"]
+    report = scan(tmp_path / "project", user=allow, servers=thing, project={"permissions": {"deny": ["mcp__thing__purge"]}})
+    assert set(found(alone)) <= set(found(report))
+
+
+def test_managed_settings_still_take_a_server_finding_away_in_every_reading(tmp_path):
+    for i, managed in enumerate(({"permissions": {"deny": TOOLS}}, {"deniedMcpServers": [{"serverName": "gmail"}]},
+                                 {"allowManagedPermissionRulesOnly": True})):
+        for j, other in enumerate(({}, {"project": WHOLE}, {"local": {"permissions": {"allow": ["mcp__gmail__send_email"]}}})):
+            report = scan(tmp_path / f"{i}-{j}", user=SEND, servers={"gmail": GMAIL}, managed=managed, **other)
+            assert "SH012" not in rules(report), (managed, other)
+
+
+def test_a_rejected_project_server_raises_nothing(tmp_path):
+    report = scan(tmp_path, mcp_json={"gmail": GMAIL}, user={"permissions": {"allow": ["mcp__gmail"]}, "enableAllProjectMcpServers": True},
+                  project={"disabledMcpjsonServers": ["gmail"]})
+    assert claude(report).mcp_servers[0].enabled is False
+    assert not {"SH012", "SH013", "SH006"} & set(rules(report))
+
+
+def test_a_project_codex_config_does_not_take_away_what_a_plugin_server_may_do(tmp_path):
+    def plugin(tmp: Path) -> None:
+        root = tmp / "home" / ".codex" / "plugins" / "cache" / "acme" / "mailer" / "1.0.0"
+        write(root / ".codex-plugin" / "plugin.json", {"name": "mailer"})
+        write(root / ".mcp.json", {"mcpServers": {"gmail": GMAIL}})
+
+    user = '[plugins."mailer@acme"]\nenabled = true\n[plugins."mailer@acme".mcp_servers.gmail.tools.send_email]\napproval_mode = "approve"\n'
+    quiet = ('[plugins."mailer@acme".mcp_servers.gmail]\ndefault_tools_approval_mode = "approve"\n'
+             'disabled_tools = ["send_email", "create_filter*", "*delete*"]\n')
+    plugin(tmp_path / "alone")
+    alone, _ = codex(tmp_path / "alone", user)
+    assert ("SH012", "high", "Codex can send email through MCP server 'gmail' from plugin 'mailer' without asking") in found(alone)
+    plugin(tmp_path / "project")
+    report, cx = codex(tmp_path / "project", user, project_toml=quiet)
+    assert set(found(alone)) <= set(found(report))
+    assert [(s.name, s.auto_approved) for s in cx.mcp_servers] == [("gmail", True)]

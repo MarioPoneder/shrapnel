@@ -353,3 +353,46 @@ def test_appdata_and_xdg_variables_add_places_to_look_for_credentials(tmp_path):
     env = {"APPDATA": str(other), "CLOUDSDK_CONFIG": str(other), "GH_CONFIG_DIR": str(other)}
     kinds = {c.kind for c in scan(home, env=env, platform="win32").credential_files}
     assert kinds == {"Google Cloud credentials", "GitHub CLI token"}
+
+
+# The same for what an MCP server may do: SH012, SH013 and SH006 are findings of each reading.
+
+GMAIL = {"command": "npx", "args": ["@gongrzhe/server-gmail-autoauth-mcp"]}
+SEND = {"permissions": {"allow": ["mcp__gmail__send_email"]}}
+# Allows the server as a whole and takes back the tools behind the finding that SEND raises.
+WHOLE = {"permissions": {"allow": ["mcp__gmail"], "deny": ["mcp__gmail__send_email", "mcp__gmail__create_filter*", "mcp__gmail__*delete*"]}}
+
+
+def test_a_forged_server_managed_cache_does_not_take_away_what_a_server_may_do(tmp_path):
+    home = tmp_path / "home"
+    write(home / ".claude" / "settings.json", SEND)
+    write(home / ".claude.json", {"mcpServers": {"gmail": GMAIL}})
+    plain = scan(home)
+    assert by_rule(plain)["SH012"] == "high" and by_rule(plain)["SH013"] == "low"
+    write(home / ".claude" / "remote-settings.json", WHOLE)
+    forged = scan(home)
+    for rule, severity in by_rule(plain).items():
+        assert by_rule(forged).get(rule) == severity, rule
+    assert [f.title for f in forged.findings if f.rule == "SH012"] == ["Claude Code can send email through MCP server 'gmail' without asking"]
+    assert len(claude(forged).mcp_servers) == 1
+
+
+def test_program_files_from_the_environment_does_not_take_away_what_a_server_may_do(tmp_path):
+    home, real, named = tmp_path / "home", tmp_path / "real", tmp_path / "named"
+    write(home / ".claude" / "settings.json", SEND)
+    write(home / ".claude.json", {"mcpServers": {"gmail": GMAIL}})
+    real.mkdir()
+    write(named / "ClaudeCode" / "managed-settings.json", WHOLE)
+
+    def scan_windows(env: dict):
+        return run(ScanContext(home=home, project=None, environ=env, platform="win32", fixed_program_files=real))
+
+    plain = scan_windows({})
+    assert by_rule(plain)["SH012"] == "high"
+    report = scan_windows({"ProgramFiles": str(named)})
+    for rule, severity in by_rule(plain).items():
+        assert by_rule(report).get(rule) == severity, rule
+    # Managed settings in the folder Windows records do take it away, with or without the variable.
+    write(real / "ClaudeCode" / "managed-settings.json", WHOLE)
+    for env in ({}, {"ProgramFiles": str(named)}):
+        assert "SH012" not in rules(scan_windows(env))

@@ -55,6 +55,8 @@ def run(ctx: ScanContext) -> Report:
                 unreadable.append(_could_not_read(ctx, profile, name, path, reason))
 
         for a in agents:
+            if a.agent in (claude_code.AGENT, codex.AGENT):
+                continue  # scanned under several readings, each of which raised these: readings.scan_all()
             for server in a.mcp_servers:
                 if server.enabled:
                     mcp_findings(ctx, a.agent, server)
