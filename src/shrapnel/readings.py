@@ -15,7 +15,7 @@ from collections.abc import Callable
 from itertools import combinations
 
 from .context import ScanContext
-from .model import AgentProfile, Finding, McpServer
+from .model import AgentProfile, Finding, Hook, McpServer
 
 
 # The switch that scans as if no project had been given. What a repository's own files say
@@ -82,30 +82,56 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
     for _, other, _ in passes:
         if other is profile:
             continue
+        # What the profile already holds is looked up in a set or a dict. Searching the list
+        # for every entry of the other pass took quadratic time: minutes for a project file
+        # with tens of thousands of rules, hooks or servers.
         for name in ("config_files", "write_scope", "allow_rules", "deny_rules", "ask_rules", "notes"):
             mine = getattr(profile, name)
-            mine.extend(x for x in getattr(other, name) if x not in mine)
-        profile.hooks.extend(h for h in other.hooks if h not in profile.hooks)
+            held = set(mine)
+            for x in getattr(other, name):
+                if x not in held:
+                    held.add(x)
+                    mine.append(x)
+        hooks = {_hook_key(h) for h in profile.hooks}
+        for h in other.hooks:
+            if _hook_key(h) not in hooks:
+                hooks.add(_hook_key(h))
+                profile.hooks.append(h)
+        # Where the first plugin with each name and path is, and the first copy of each server.
+        plugins: dict[tuple, int] = {}
+        for i, p in enumerate(profile.plugins):
+            plugins.setdefault((p.name, p.path), i)
         for plugin in other.plugins:
-            twin = next((p for p in profile.plugins if (p.name, p.path) == (plugin.name, plugin.path)), None)
+            twin = plugins.get((plugin.name, plugin.path))
             if twin is None:
+                plugins[plugin.name, plugin.path] = len(profile.plugins)
                 profile.plugins.append(plugin)
-            elif plugin.enabled and not twin.enabled:
-                profile.plugins[profile.plugins.index(twin)] = plugin
+            elif plugin.enabled and not profile.plugins[twin].enabled:
+                profile.plugins[twin] = plugin
+        servers: dict[tuple, int] = {}
+        for i, s in enumerate(profile.mcp_servers):
+            servers.setdefault(_server_key(s), i)
         for server in other.mcp_servers:
-            twin = next((s for s in profile.mcp_servers if _same(s, server)), None)
+            twin = servers.get(_server_key(server))
             if twin is None:
+                servers[_server_key(server)] = len(profile.mcp_servers)
                 profile.mcp_servers.append(server)
-            elif _reach(server) > _reach(twin):
-                profile.mcp_servers[profile.mcp_servers.index(twin)] = server
+            elif _reach(server) > _reach(profile.mcp_servers[twin]):
+                profile.mcp_servers[twin] = server
     if labels:
         profile.notes.append("approval, sandbox and network are shown " + " and ".join(labels)
                              + ": that reading has the worse findings")
     return profile
 
 
-def _same(a: McpServer, b: McpServer) -> bool:
-    return (a.name, a.scope, a.source, a.plugin, a.target) == (b.name, b.scope, b.source, b.plugin, b.target)
+def _server_key(s: McpServer) -> tuple:
+    """What two passes' copies of one server have in common."""
+    return (s.name, s.scope, s.source, s.plugin, s.target)
+
+
+def _hook_key(h: Hook) -> tuple:
+    """A hook as a value a set can hold: the four fields that two equal hooks share."""
+    return (h.agent, h.event, h.command, h.source)
 
 
 def _reach(s: McpServer) -> tuple:
