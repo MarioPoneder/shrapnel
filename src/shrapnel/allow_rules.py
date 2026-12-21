@@ -15,7 +15,8 @@ https://code.claude.com/docs/en/permissions as of December 2026:
 
 A rule is risky when the program it names can run other programs, evaluate code or talk to
 the network, and for a few broad tools (git, npm, make and the like) when the `*` comes
-straight after the program or after a subcommand that runs things.
+straight after the program or after a subcommand that runs things. Options that git takes
+before its subcommand, such as `-C <folder>`, are passed over first.
 
 This is a list, so it has gaps: any program can be given a way to run another. The list
 aims at the ones people write rules for. Gemini CLI's `tools.allowed` entries are read the
@@ -110,6 +111,13 @@ _BROAD: dict[str, set[str]] = {
     "brew": {"install"},
 }
 
+# Options of git that stand before the subcommand and leave it open. The second set takes its
+# value as the next word, the third in the same word: git -C <folder> --git-dir=<folder> status.
+_GIT_OPTIONS = {"-p", "--paginate", "-P", "--no-pager", "--no-replace-objects", "--no-lazy-fetch", "--no-optional-locks",
+                "--no-advice", "--bare", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
+_GIT_OPTIONS_THEN_VALUE = {"-C", "--git-dir", "--work-tree", "--namespace"}
+_GIT_OPTIONS_WITH_VALUE = ("--git-dir=", "--work-tree=", "--namespace=", "--exec-path=", "--config-env=", "--attr-source=")
+
 # What Claude Code strips from the front of a command before it matches a rule.
 _WRAPPERS = {"timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "noglob"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -179,6 +187,13 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
         return f"'{name}' runs commands or code, or reaches the network"
     if name in _BROAD:
         rest = words[1:]
+        while name == "git" and rest and (rest[0] in _GIT_OPTIONS or rest[0] in _GIT_OPTIONS_THEN_VALUE
+                                          or rest[0].startswith(_GIT_OPTIONS_WITH_VALUE)):
+            # `git -C <folder> *` is every git subcommand in that folder, `git -c` among them.
+            option = rest[:2] if rest[0] in _GIT_OPTIONS_THEN_VALUE else rest[:1]
+            rest = rest[len(option):]
+            if not rest and option[-1].endswith("*") and not spec[2000:]:
+                return "every 'git' subcommand"  # the rule ends in a wildcard before it names one
         if rest and rest[0].startswith("*"):
             return f"every '{name}' subcommand"
         after = [w for w in rest[1:] if w != "--"]

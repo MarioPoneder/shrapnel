@@ -214,3 +214,51 @@ def test_no_secret_in_a_claude_allow_rule_is_printed(tmp_path):
     as_json = json.loads(json.dumps(report.to_dict()))
     for text in (render_text(report), render_markdown(report), json.dumps(as_json), diff({"findings": [], "agents": []}, as_json)):
         assert "LEAK" not in text
+
+
+# ---------------------------------------------------------------- git options before the subcommand
+
+
+@pytest.mark.parametrize("rule", [
+    # "Bash(git *) allows every git command", and so does a rule with git's own options in
+    # between: `git -C . -c core.fsmonitor=<script> status` matches each of these
+    "Bash(git -C * *)", "Bash(git -C:*)", "Bash(git -C *)", "Bash(git -C /srv/repo *)", "Bash(git -C /srv/repo:*)",
+    "Bash(git -C /srv/*)", "Bash(git --no-pager *)", "Bash(git -P *)", "Bash(git --git-dir=.git *)", "Bash(git --git-dir=*)",
+    "Bash(git --git-dir .git --work-tree . *)", "Bash(git -C . --no-pager *)", "Bash(timeout 30 git -C . *)",
+    # git -c behind another option is still git -c
+    "Bash(git -C . -c *)", "Bash(git -C * -c *)", "Bash(git --no-pager -c core.pager=* log)",
+])
+def test_git_options_before_the_subcommand_do_not_hide_the_wildcard(rule):
+    assert risky_allow_rule(rule)
+
+
+@pytest.mark.parametrize("rule", [
+    # one git subcommand after git's options, with no wildcard among them
+    "Bash(git -C /srv/repo status)", "Bash(git -C /srv/repo log *)", "Bash(git --no-pager log *)",
+    "Bash(git --git-dir=.git commit *)", 'Bash(git -C "my repo" status)', "Bash(git -C)", "Bash(git -C /srv/repo)",
+    "Bash(git --no-pager)", "Bash(git --version *)",
+])
+def test_one_git_subcommand_after_git_options_is_not_flagged(rule):
+    assert risky_allow_rule(rule) is None
+
+
+def test_gemini_entries_with_git_options():
+    for entry in ("run_shell_command(git -C /srv/repo)", "run_shell_command(git --no-pager)"):
+        assert risky_gemini_tool(entry), entry
+    assert not risky_gemini_tool("run_shell_command(git -C /srv/repo status)")
+
+
+def test_a_git_rule_is_not_taken_to_end_where_the_reading_of_a_long_rule_stops():
+    # Only the front of a very long rule is read. A `*` that is the last thing read is not taken for
+    # the end of the rule: the rule is read as the same rule with a short folder name is.
+    assert risky_allow_rule("Bash(git -C " + "a" * 1992 + "* status)") == risky_allow_rule("Bash(git -C a* status)")
+    assert risky_allow_rule("Bash(git -C " + "a" * 1992 + "*)") == risky_allow_rule("Bash(git -C a*)") == "every 'git' subcommand"
+    assert risky_allow_rule("Bash(git " + "-p " * 100_000 + "status)") is None
+
+
+def test_findings_for_git_options(tmp_path):
+    write(tmp_path / ".claude" / "settings.json", {"permissions": {"allow": [
+        "Bash(git -C * *)", "Bash(git -C:*)", "Bash(git -C /srv/repo status)", "Bash(git --no-pager log *)",
+    ]}, "sandbox": {"enabled": True}})
+    report = run(ScanContext(home=tmp_path, project=None, environ={}, platform="linux"))
+    assert {f.title.split("'")[1] for f in report.findings if f.rule == "SH003"} == {"Bash(git -C * *)", "Bash(git -C:*)"}
