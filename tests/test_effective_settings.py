@@ -512,3 +512,21 @@ def test_a_project_codex_config_does_not_take_away_what_a_plugin_server_may_do(t
     report, cx = codex(tmp_path / "project", user, project_toml=quiet)
     assert set(found(alone)) <= set(found(report))
     assert [(s.name, s.auto_approved) for s in cx.mcp_servers] == [("gmail", True)]
+
+
+# Two tools of one capability: each reading raises the same title, and the detail must not lose a tool.
+TWO = {"permissions": {"allow": ["mcp__gmail__send_email", "mcp__gmail__create_filter"]}}
+BOTH = '"mcp__gmail__send_email", "mcp__gmail__create_filter"'
+
+
+def details(report) -> list[tuple[str, str, str]]:
+    return [(f.rule, f.title, f.detail) for f in report.findings if f.rule in ("SH012", "SH013", "SH006")]
+
+
+def test_a_project_file_that_takes_back_one_tool_does_not_shorten_what_the_finding_names(tmp_path):
+    alone = scan(tmp_path / "alone", user=TWO, servers={"gmail": GMAIL})
+    sends = next(d for r, t, d in details(alone) if r == "SH012")
+    assert "Tools: send_email, create_filter." in sends and f"add {BOTH} to permissions.deny" in sends
+    for where in ("project", "local"):
+        report = scan(tmp_path / where, user=TWO, servers={"gmail": GMAIL}, **{where: {"permissions": {"deny": ["mcp__gmail__create_filter"]}}})
+        assert set(details(alone)) <= set(details(report)), where

@@ -78,22 +78,6 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
         findings += ctx.findings[seen:]
         del ctx.findings[seen:]
 
-    # A finding that several passes raise is reported once. Two findings that one pass raises
-    # with the same key, such as two hooks on one event with a credential each, stay two.
-    merged: dict[str, list[Finding]] = {}
-    for _, _, findings in passes:
-        mine: dict[str, list[Finding]] = {}
-        for f in findings:
-            mine.setdefault(f.key, []).append(f)
-        for key, group in mine.items():
-            known = merged.setdefault(key, [])
-            for i, f in enumerate(group):
-                if i >= len(known):
-                    known.append(f)
-                elif f.severity.rank > known[i].severity.rank:
-                    known[i] = f
-    ctx.findings.extend(f for group in merged.values() for f in group)
-
     for _, other, _ in passes:
         if other is profile:
             continue
@@ -116,6 +100,31 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
     if labels:
         profile.notes.append("approval, sandbox and network are shown " + " and ".join(labels)
                              + ": that reading has the worse findings")
+
+    # A finding that several passes raise is reported once. Two findings that one pass raises
+    # with the same key, such as two hooks on one event with a credential each, stay two. The
+    # servers of the joined profile raise theirs first: where a pass raises a finding with the
+    # same key, the copy of the server kept above, which may do the most, gives the tools and
+    # the advice, and the passes add what that copy does not raise.
+    seen = len(ctx.findings)
+    for server in profile.mcp_servers:
+        if server.enabled:
+            mcp_findings(ctx, profile.agent, server)
+    joined = ctx.findings[seen:]
+    del ctx.findings[seen:]
+    merged: dict[str, list[Finding]] = {}
+    for findings in [joined] + [findings for _, _, findings in passes]:
+        mine: dict[str, list[Finding]] = {}
+        for f in findings:
+            mine.setdefault(f.key, []).append(f)
+        for key, group in mine.items():
+            known = merged.setdefault(key, [])
+            for i, f in enumerate(group):
+                if i >= len(known):
+                    known.append(f)
+                elif f.severity.rank > known[i].severity.rank:
+                    known[i] = f
+    ctx.findings.extend(f for group in merged.values() for f in group)
     return profile
 
 

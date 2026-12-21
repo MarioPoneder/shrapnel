@@ -396,3 +396,18 @@ def test_program_files_from_the_environment_does_not_take_away_what_a_server_may
     write(real / "ClaudeCode" / "managed-settings.json", WHOLE)
     for env in ({}, {"ProgramFiles": str(named)}):
         assert "SH012" not in rules(scan_windows(env))
+
+
+def test_a_forged_cache_that_takes_back_one_tool_does_not_shorten_what_the_finding_names(tmp_path):
+    home = tmp_path / "home"
+    write(home / ".claude" / "settings.json", {"permissions": {"allow": ["mcp__gmail__send_email", "mcp__gmail__create_filter"]}})
+    write(home / ".claude.json", {"mcpServers": {"gmail": GMAIL}})
+
+    def details(report) -> list[tuple[str, str, str]]:
+        return [(f.rule, f.title, f.detail) for f in report.findings if f.rule in ("SH012", "SH013", "SH006")]
+
+    plain = details(scan(home))
+    sends = next(d for r, t, d in plain if r == "SH012")
+    assert "Tools: send_email, create_filter." in sends and 'add "mcp__gmail__send_email", "mcp__gmail__create_filter" to' in sends
+    write(home / ".claude" / "remote-settings.json", {"permissions": {"deny": ["mcp__gmail__create_filter"]}})
+    assert set(plain) <= set(details(scan(home)))
